@@ -407,7 +407,7 @@ func TestPreviewStaticNavigationAndWExamAutoSeed(t *testing.T) {
 	prefix := "/app-preview/_cand/cand-v1"
 
 	loginJS := `if (me) { location.assign(destination(me)); } else { window.location.replace(buildNext(user, '/')); }`
-	if got := rewriteJSRootNavStatic(loginJS, prefix); !strings.Contains(got, "(globalThis.__wbLoc||location).assign(destination(me))") || !strings.Contains(got, "(globalThis.__wbLoc||window.location).replace(buildNext(user, '/'))") {
+	if got := rewriteJSRootNavStatic(loginJS, prefix); !strings.Contains(got, "globalThis.__wbLocOf(location).assign(destination(me))") || !strings.Contains(got, "globalThis.__wbLocOf(window.location).replace(buildNext(user, '/'))") {
 		t.Fatalf("dynamic navigation missing: %s", got)
 	}
 	// Static template literal still rewrites directly without double-wrapping.
@@ -774,7 +774,7 @@ func TestPreviewNativeRedirectSession_DeferScriptsDOMContentLoadedAndUserIsolati
 		"fetch('" + yimoBase + "/api/login'",
 		"fetch(`" + yimoBase + "/api/attempts/${attemptId}/submit`",
 		"x.open('PATCH', '" + yimoBase + "/api/draft')",
-		"(globalThis.__wbLoc||location).assign(nextTarget)",
+		"globalThis.__wbLocOf(location).assign(nextTarget)",
 		"location.replace(`" + yimoBase + "/result?id=${attemptId}`)",
 	} {
 		if !strings.Contains(wJS.Body.String(), want) {
@@ -1524,7 +1524,7 @@ async function doLogin(data) {
 		if !strings.Contains(body, wantBtn) {
 			t.Fatalf("expected inline onclick attribute statically rewritten and NOT wrapped/truncated (%q), got:\n%s", wantBtn, body)
 		}
-		if !strings.Contains(body, "(globalThis.__wbLoc||location).href = data.role === 'admin' ? '/admin.html' : '/';") ||
+		if !strings.Contains(body, "globalThis.__wbLocOf(location).href = data.role === 'admin' ? '/admin.html' : '/';") ||
 			strings.Contains(body, "window.__wbPrevRw?") || !strings.Contains(body, "window.__wbPrevRw = rw;") {
 			t.Fatalf("expected the proxied dynamic assignment and the runtime shim, got:\n%s", body)
 		}
@@ -1941,13 +1941,24 @@ func TestPreviewSubpathDynamicNavigation(t *testing.T) {
  location.href = data.role === 'admin' ? '/admin.html' : '/';
  window.location = dynamicPath;
  self.location.href = '/literal';
- globalThis.location = next;`
+ globalThis.location = next;
+ const asiTarget = getNext()
+ location.assign(asiTarget)
+ const asiHref = getNext()
+ window.location = asiHref
+ const queryUrl = '/search?location=London&window.location.href=/bad';
+ const quotedCall = "fetch('/do-not-touch'); location.assign(bad)";
+ const tplText = ` + "`redirecting via location.href=${queryUrl} after ${(location.replace(tplTarget), 'ok')}`" + `;
+ const navRe = /location\.href=|location=London|window\.location\.assign\(/;
+ // location.assign(commentedOut)`
 	const setup = `
 const assert=require('node:assert/strict');
 globalThis.window=globalThis.self=globalThis;
 window.navigation=undefined;
 globalThis.document={addEventListener(){}};
-const calls=[], me={}, user={}, data={role:'admin'}, dynamicPath='/dynamic', next='/next';
+const calls=[], me={}, user={}, data={role:'admin'}, dynamicPath='/dynamic', next='/next', tplTarget='/from-tpl';
+let seq=0;
+const getNext = () => '/asi-'+(++seq);
 const destination = who => { assert.equal(who,me); return '/me'; };
 const buildNext = (who,root) => {assert.equal(who,user);return root+'user';};
 const loc=window.location={origin:'https://preview.example'};
@@ -1961,8 +1972,22 @@ Object.defineProperties(loc,{
 	const assertions = `
 window.__wbLoc.reload();
 assert.equal(window.__wbLoc.href,loc.origin+'/');
+assert.equal(queryUrl,'/search?location=London&window.location.href=/bad');
+assert.equal(quotedCall,"fetch('/do-not-touch'); location.assign(bad)");
+assert.equal(tplText,'redirecting via location.href=/search?location=London&window.location.href=/bad after ok');
+assert.equal(navRe.test('location=London'),true);
 const P=process.argv[1];
-assert.deepEqual(calls,[['assign',P+'/me'],['replace',P+'/user'],['href',P+'/admin.html'],['href',P+'/dynamic'],['href',P+'/literal'],['href',P+'/next']]);
+assert.deepEqual(calls,[
+ ['assign',P+'/me'],
+ ['replace',P+'/user'],
+ ['href',P+'/admin.html'],
+ ['href',P+'/dynamic'],
+ ['href',P+'/literal'],
+ ['href',P+'/next'],
+ ['assign',P+'/asi-1'],
+ ['href',P+'/asi-2'],
+ ['replace',P+'/from-tpl']
+]);
 `
 	rewrite := func(ct, body string) string {
 		t.Helper()

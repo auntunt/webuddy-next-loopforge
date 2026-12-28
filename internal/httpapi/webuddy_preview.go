@@ -482,13 +482,181 @@ func rewriteRootMatch(re *regexp.Regexp, src, prefix string) string {
 	})
 }
 
+func rewriteRootMatchInCode(re *regexp.Regexp, src, prefix string) string {
+	mask := executableJSMask(src)
+	var buf strings.Builder
+	last := 0
+	for _, m := range re.FindAllStringSubmatchIndex(src, -1) {
+		if len(m) != 6 || m[0]+1 >= m[4] || !slices.Contains(mask[m[0]+1:m[4]], true) {
+			continue
+		}
+		sub2 := src[m[4]:m[5]]
+		if strings.HasPrefix(sub2, prefix+"/") || sub2 == prefix+`"` || sub2 == prefix+`'` || sub2 == prefix+"`" {
+			continue
+		}
+		buf.WriteString(src[last:m[4]])
+		buf.WriteString(prefix)
+		last = m[4]
+	}
+	buf.WriteString(src[last:])
+	return buf.String()
+}
+
+func isASCIIJSIdentStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+}
+
+func isASCIIJSIdentCont(c byte) bool {
+	return isASCIIJSIdentStart(c) || (c >= '0' && c <= '9')
+}
+
+func jsSlashStartsRegex(prevByte byte, prevIdent string) bool {
+	switch prevIdent {
+	case "return", "throw", "case", "typeof", "void", "delete", "in", "instanceof", "new", "yield", "await", "of", "else":
+		return true
+	}
+	return prevByte == 0 || strings.IndexByte("(,=:[!&|?{};~+-*%<>^", prevByte) >= 0
+}
+
+// executableJSMask marks bytes belonging to executable JavaScript expressions,
+// leaving strings, comments, single-line regex literals, and raw template text
+// unmarked (while marking ${...} template expressions as executable).
+func executableJSMask(src string) []bool {
+	mask := make([]bool, len(src))
+	var tplBraces []int
+	var prevByte byte
+	var prevIdent string
+
+	scanTemplateText := func(i int) int {
+		for i < len(src) {
+			if src[i] == '\\' {
+				i += 2
+				continue
+			}
+			if src[i] == '`' {
+				prevByte, prevIdent = '`', ""
+				return i + 1
+			}
+			if src[i] == '$' && i+1 < len(src) && src[i+1] == '{' {
+				tplBraces = append(tplBraces, 1)
+				prevByte, prevIdent = '{', ""
+				return i + 2
+			}
+			i++
+		}
+		return i
+	}
+
+	for i := 0; i < len(src); {
+		c := src[i]
+		if c == '/' && i+1 < len(src) && src[i+1] == '/' {
+			i += 2
+			for i < len(src) && src[i] != '\n' && src[i] != '\r' {
+				i++
+			}
+			continue
+		}
+		if c == '/' && i+1 < len(src) && src[i+1] == '*' {
+			i += 2
+			for i+1 < len(src) && !(src[i] == '*' && src[i+1] == '/') {
+				i++
+			}
+			i += 2
+			continue
+		}
+		if c == '\'' || c == '"' {
+			q := c
+			i++
+			for i < len(src) {
+				if src[i] == '\\' {
+					i += 2
+					continue
+				}
+				if src[i] == q || src[i] == '\n' {
+					i++
+					break
+				}
+				i++
+			}
+			prevByte, prevIdent = q, ""
+			continue
+		}
+		if c == '`' {
+			i = scanTemplateText(i + 1)
+			continue
+		}
+		if c == '}' && len(tplBraces) > 0 {
+			mask[i] = true
+			tplBraces[len(tplBraces)-1]--
+			if tplBraces[len(tplBraces)-1] == 0 {
+				tplBraces = tplBraces[:len(tplBraces)-1]
+				i = scanTemplateText(i + 1)
+				continue
+			}
+			prevByte, prevIdent = '}', ""
+			i++
+			continue
+		}
+		if c == '{' && len(tplBraces) > 0 {
+			tplBraces[len(tplBraces)-1]++
+		}
+		if c == '/' && jsSlashStartsRegex(prevByte, prevIdent) {
+			i++
+			inClass := false
+			for i < len(src) && src[i] != '\n' && src[i] != '\r' {
+				if src[i] == '\\' {
+					i += 2
+					continue
+				}
+				if src[i] == '[' {
+					inClass = true
+				} else if src[i] == ']' {
+					inClass = false
+				} else if src[i] == '/' && !inClass {
+					i++
+					for i < len(src) && isASCIIJSIdentCont(src[i]) {
+						i++
+					}
+					break
+				}
+				i++
+			}
+			prevByte, prevIdent = '/', ""
+			continue
+		}
+		if isASCIIJSIdentStart(c) {
+			end := i + 1
+			for end < len(src) && isASCIIJSIdentCont(src[end]) {
+				end++
+			}
+			for k := i; k < end; k++ {
+				mask[k] = true
+			}
+			prevIdent = src[i:end]
+			prevByte = src[end-1]
+			i = end
+			continue
+		}
+		mask[i] = true
+		if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+			prevByte, prevIdent = c, ""
+		}
+		i++
+	}
+	return mask
+}
+
 func rewriteJSRootNavStatic(src, prefix string) string {
-	// Only replace the left side. The expression on the right may contain
-	// nested calls, templates or ternaries and is evaluated by the browser.
+	// Only replace the left side in executable code spans. Using an identifier
+	// prefix (globalThis.__wbLocOf(...)) preserves JavaScript ASI statement boundaries.
+	inCode := executableJSMask(src)
 	var buf strings.Builder
 	last := 0
 	for _, m := range jsNavLHS.FindAllStringSubmatchIndex(src, -1) {
 		start, end := m[2], m[1]
+		if !inCode[start] {
+			continue
+		}
 		loc, op := src[start:m[3]], src[m[4]:end]
 		if strings.HasSuffix(op, "=") && (end == len(src) || src[end] == '=' || src[end] == '>') {
 			continue
@@ -512,7 +680,7 @@ func rewriteJSRootNavStatic(src, prefix string) string {
 			continue
 		}
 		buf.WriteString(src[last:start])
-		buf.WriteString("(globalThis.__wbLoc||" + loc + ")")
+		buf.WriteString("globalThis.__wbLocOf(" + loc + ")")
 		if bare {
 			buf.WriteString(".href")
 		}
@@ -521,11 +689,11 @@ func rewriteJSRootNavStatic(src, prefix string) string {
 	}
 	buf.WriteString(src[last:])
 	out := buf.String()
-	out = rewriteRootMatch(jsFetchRootRe, out, prefix)
-	out = rewriteRootMatch(jsXHROpenRootRe, out, prefix)
-	out = rewriteRootMatch(jsModuleFromRootRe, out, prefix)
-	out = rewriteRootMatch(jsDynamicImportRootRe, out, prefix)
-	return rewriteRootMatch(jsSideEffectImportRootRe, out, prefix)
+	out = rewriteRootMatchInCode(jsFetchRootRe, out, prefix)
+	out = rewriteRootMatchInCode(jsXHROpenRootRe, out, prefix)
+	out = rewriteRootMatchInCode(jsModuleFromRootRe, out, prefix)
+	out = rewriteRootMatchInCode(jsDynamicImportRootRe, out, prefix)
+	return rewriteRootMatchInCode(jsSideEffectImportRootRe, out, prefix)
 }
 
 // ANY /app-preview/:projectId and /app-preview/:projectId/*path
@@ -3297,6 +3465,7 @@ func buildCandidatePreviewShim(candidateID, prefix, sid string) string {
       return true;
     }
   });
+  window.__wbLocOf = l => l === loc ? window.__wbLoc : l;
   if (window.navigation?.addEventListener) {
     window.navigation.addEventListener('navigate', e => {
       if (!e.canIntercept || e.hashChange || e.formData || e.downloadRequest || e.destination?.sameDocument) return;

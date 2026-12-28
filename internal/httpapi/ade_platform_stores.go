@@ -200,6 +200,25 @@ func decodeADEPlatformStateFrom[T any](ps *repo.PlatformStateRepo, namespace, pa
 	return legacySnapshot[T](namespace, path)
 }
 
+// Runtime writes must never implicitly migrate local legacy files into SQL
+// (AGENTS.md:49-52), nor silently overwrite an unmigrated or unreadable legacy file.
+func requireNoUnmigratedLegacySnapshot[T any](namespace, path string) error {
+	if !legacyJSONFallbackEnabled() {
+		return nil
+	}
+	raw, found, err := readLegacyJSON(namespace, path)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return nil
+	}
+	if _, err := decodeADESnapshot[T](namespace, raw); err != nil {
+		return err
+	}
+	return fmt.Errorf("%s has unmigrated legacy snapshot %s: run ImportLegacyADEPlatformStates before writing", namespace, path)
+}
+
 var errADEUnchanged = errors.New("ADE state unchanged")
 
 // The caller holds the store lock and initializes cache for memory-only use.
@@ -218,8 +237,9 @@ func mutateADEPlatformState[T any](namespace, path string, cache *T, fn func(*T)
 		var err error
 		if found {
 			next, err = decodeADESnapshot[T](namespace, raw)
-		} else {
-			next, err = legacySnapshot[T](namespace, path)
+		} else if err = requireNoUnmigratedLegacySnapshot[T](namespace, path); err == nil {
+			var zero T
+			next = zero
 		}
 		if err != nil {
 			return nil, err

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"path/filepath"
@@ -89,6 +90,94 @@ func (s *tenantStore) ensureLoaded() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureLoadedLocked()
+}
+
+func (s *tenantStore) snapshot() (tenantStateSnapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureLoadedLocked()
+	if s.loadErr != nil {
+		return tenantStateSnapshot{}, s.loadErr
+	}
+	return cloneTenantStateSnapshot(s.state), nil
+}
+
+func cloneTenantStateSnapshot(in tenantStateSnapshot) tenantStateSnapshot {
+	out := tenantStateSnapshot{
+		Tenants:          make(map[string]Tenant, len(in.Tenants)),
+		ProjectTenants:   make(map[string]string, len(in.ProjectTenants)),
+		WorkflowTenants:  make(map[string]string, len(in.WorkflowTenants)),
+		UserActiveTenant: make(map[int64]string, len(in.UserActiveTenant)),
+	}
+	for k, v := range in.Tenants {
+		cp := v
+		if len(v.Members) > 0 {
+			cp.Members = append([]TenantMember(nil), v.Members...)
+		}
+		if len(v.EnabledPresetSOPIDs) > 0 {
+			cp.EnabledPresetSOPIDs = append([]string(nil), v.EnabledPresetSOPIDs...)
+		}
+		out.Tenants[k] = cp
+	}
+	for k, v := range in.ProjectTenants {
+		out.ProjectTenants[k] = v
+	}
+	for k, v := range in.WorkflowTenants {
+		out.WorkflowTenants[k] = v
+	}
+	for k, v := range in.UserActiveTenant {
+		out.UserActiveTenant[k] = v
+	}
+	return out
+}
+
+func (snap tenantStateSnapshot) projectTenant(projectID string) string {
+	pid := strings.TrimSpace(projectID)
+	if pid == "" {
+		return DefaultTenantID
+	}
+	if tid := strings.TrimSpace(snap.ProjectTenants[pid]); tid != "" {
+		return tid
+	}
+	return DefaultTenantID
+}
+
+func (snap tenantStateSnapshot) workflowTenant(wf domain.WorkflowDefinition) string {
+	if wf.Generic || isCanonicalPresetWorkflowID(wf.ID) {
+		return ""
+	}
+	if tid := strings.TrimSpace(snap.WorkflowTenants[wf.ID]); tid != "" {
+		return tid
+	}
+	if strings.TrimSpace(wf.ProjectID) != "" {
+		return snap.projectTenant(wf.ProjectID)
+	}
+	return DefaultTenantID
+}
+
+func (snap tenantStateSnapshot) presetSOPEnabled(tenantID, workflowID string) bool {
+	t, ok := snap.Tenants[strings.TrimSpace(tenantID)]
+	if !ok || t.PresetSOPPolicy != "selected" {
+		return true
+	}
+	for _, id := range t.EnabledPresetSOPIDs {
+		if id == workflowID {
+			return true
+		}
+	}
+	return false
+}
+
+func (snap tenantStateSnapshot) userInAnyTenant(userID int64) bool {
+	if userID <= 0 {
+		return false
+	}
+	for _, t := range snap.Tenants {
+		if _, ok := tenantMemberRole(t, userID); ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *tenantStore) ensureLoadedLocked() {
@@ -292,7 +381,7 @@ func (s *tenantStore) ensurePersonalTenantForUser(userID int64, loginName string
 		return nil
 	})
 	if err != nil {
-		return tenantStateUnavailableID
+		return activeTenantUnavailableID
 	}
 	return selected
 }
@@ -311,23 +400,23 @@ func (s *tenantStore) ensureUserTenantMembership(userID int64, loginName string,
 	return s.ensurePersonalTenantForUser(userID, loginName)
 }
 
-const tenantStateUnavailableID = "__tenant_state_unavailable__"
+// Distinct sentinels ensure currentActiveTenant(r) == projectTenant(pid)
+// NEVER evaluates to true when tenant state fails to load.
+const (
+	tenantStateUnavailableID  = "__tenant_state_unavailable__"
+	activeTenantUnavailableID = "__active_tenant_unavailable__"
+)
+
+func isUnavailableTenantID(id string) bool {
+	return id == tenantStateUnavailableID || id == activeTenantUnavailableID
+}
 
 func (s *tenantStore) projectTenant(projectID string) string {
-	s.ensureLoaded()
-	pid := strings.TrimSpace(projectID)
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.loadErr != nil {
+	snap, err := s.snapshot()
+	if err != nil {
 		return tenantStateUnavailableID
 	}
-	if pid == "" {
-		return DefaultTenantID
-	}
-	if tid := strings.TrimSpace(s.state.ProjectTenants[pid]); tid != "" {
-		return tid
-	}
-	return DefaultTenantID
+	return snap.projectTenant(projectID)
 }
 
 func (s *tenantStore) bindProjectTenant(projectID, tenantID string) error {
@@ -335,6 +424,9 @@ func (s *tenantStore) bindProjectTenant(projectID, tenantID string) error {
 	tid := strings.TrimSpace(tenantID)
 	if pid == "" || tid == "" {
 		return nil
+	}
+	if isUnavailableTenantID(tid) {
+		return errors.New("tenant state unavailable")
 	}
 	return s.mutateTenantState(func(state *tenantStateSnapshot) error {
 		state.ProjectTenants[pid] = tid
@@ -346,21 +438,11 @@ func (s *tenantStore) workflowTenant(wf domain.WorkflowDefinition) string {
 	if wf.Generic || isCanonicalPresetWorkflowID(wf.ID) {
 		return "" // platform preset SOP
 	}
-	s.ensureLoaded()
-	s.mu.RLock()
-	loadErr := s.loadErr
-	tid := strings.TrimSpace(s.state.WorkflowTenants[wf.ID])
-	s.mu.RUnlock()
-	if loadErr != nil {
+	snap, err := s.snapshot()
+	if err != nil {
 		return tenantStateUnavailableID
 	}
-	if tid != "" {
-		return tid
-	}
-	if strings.TrimSpace(wf.ProjectID) != "" {
-		return s.projectTenant(wf.ProjectID)
-	}
-	return DefaultTenantID
+	return snap.workflowTenant(wf)
 }
 
 func (s *tenantStore) bindWorkflowTenant(workflowID, tenantID string) error {
@@ -369,6 +451,9 @@ func (s *tenantStore) bindWorkflowTenant(workflowID, tenantID string) error {
 	if wid == "" || tid == "" {
 		return nil
 	}
+	if isUnavailableTenantID(tid) {
+		return errors.New("tenant state unavailable")
+	}
 	return s.mutateTenantState(func(state *tenantStateSnapshot) error {
 		state.WorkflowTenants[wid] = tid
 		return nil
@@ -376,10 +461,15 @@ func (s *tenantStore) bindWorkflowTenant(workflowID, tenantID string) error {
 }
 
 func (s *tenantStore) getTenant(tenantID string) (Tenant, bool) {
-	s.ensureLoaded()
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	t, ok := s.state.Tenants[strings.TrimSpace(tenantID)]
+	tid := strings.TrimSpace(tenantID)
+	if tid == "" || isUnavailableTenantID(tid) {
+		return Tenant{}, false
+	}
+	snap, err := s.snapshot()
+	if err != nil {
+		return Tenant{}, false
+	}
+	t, ok := snap.Tenants[tid]
 	return t, ok
 }
 
@@ -387,14 +477,12 @@ func (s *tenantStore) activeTenantForUser(userID int64, isPlatformAdmin bool) st
 	if userID <= 0 {
 		return DefaultTenantID
 	}
-	s.ensureLoaded()
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.loadErr != nil {
-		return tenantStateUnavailableID
+	snap, err := s.snapshot()
+	if err != nil {
+		return activeTenantUnavailableID
 	}
-	if active := strings.TrimSpace(s.state.UserActiveTenant[userID]); active != "" {
-		if t, ok := s.state.Tenants[active]; ok {
+	if active := strings.TrimSpace(snap.UserActiveTenant[userID]); active != "" {
+		if t, ok := snap.Tenants[active]; ok {
 			if isPlatformAdmin {
 				return active
 			}
@@ -404,13 +492,13 @@ func (s *tenantStore) activeTenantForUser(userID int64, isPlatformAdmin bool) st
 		}
 	}
 	// Fallback to first tenant the user belongs to
-	ids := make([]string, 0, len(s.state.Tenants))
-	for id := range s.state.Tenants {
+	ids := make([]string, 0, len(snap.Tenants))
+	for id := range snap.Tenants {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
 	for _, id := range ids {
-		if _, mem := tenantMemberRole(s.state.Tenants[id], userID); mem {
+		if _, mem := tenantMemberRole(snap.Tenants[id], userID); mem {
 			return id
 		}
 	}
@@ -535,8 +623,16 @@ func (d deps) userHasDefaultTenantProject(userID int64) bool {
 	if userID <= 0 || d.repo == nil {
 		return false
 	}
-	for _, p := range d.repo.Projects() {
-		if defaultTenantStore.projectTenant(p.ID) != DefaultTenantID {
+	snap, err := defaultTenantStore.snapshot()
+	if err != nil {
+		return false
+	}
+	return userHasDefaultTenantProjectInSnapshot(snap, d.repo.Projects(), userID)
+}
+
+func userHasDefaultTenantProjectInSnapshot(snap tenantStateSnapshot, projects []domain.Project, userID int64) bool {
+	for _, p := range projects {
+		if snap.projectTenant(p.ID) != DefaultTenantID {
 			continue
 		}
 		if p.OwnerID == userID {
@@ -559,23 +655,45 @@ func (d deps) currentActiveTenant(r *http.Request) string {
 	if !ok || user == nil || user.ID <= 0 {
 		return DefaultTenantID
 	}
+	snap, err := defaultTenantStore.snapshot()
+	if err != nil {
+		return activeTenantUnavailableID
+	}
 	isAdmin := d.isPlatformAdmin(r)
-	return defaultTenantStore.ensureUserTenantMembership(user.ID, user.LoginName, isAdmin, d.userHasDefaultTenantProject(user.ID))
+	hasDefaultProj := false
+	if !isAdmin && !teamFullAccessEnabled() && !snap.userInAnyTenant(user.ID) && d.repo != nil {
+		hasDefaultProj = userHasDefaultTenantProjectInSnapshot(snap, d.repo.Projects(), user.ID)
+	}
+	return defaultTenantStore.ensureUserTenantMembership(user.ID, user.LoginName, isAdmin, hasDefaultProj)
 }
 
 func (d deps) userCanAccessTenant(userID int64, isPlatformAdmin bool, tenantID string) bool {
+	if isUnavailableTenantID(tenantID) {
+		return false
+	}
 	if !authRequired() || isPlatformAdmin {
 		return true
 	}
 	if userID <= 0 {
 		return true // service token without user identity
 	}
-	defaultTenantStore.ensureUserTenantMembership(userID, "", false, d.userHasDefaultTenantProject(userID))
+	snap, err := defaultTenantStore.snapshot()
+	if err != nil {
+		return false
+	}
+	hasDefaultProj := false
+	if !teamFullAccessEnabled() && !snap.userInAnyTenant(userID) && d.repo != nil {
+		hasDefaultProj = userHasDefaultTenantProjectInSnapshot(snap, d.repo.Projects(), userID)
+	}
+	defaultTenantStore.ensureUserTenantMembership(userID, "", false, hasDefaultProj)
 	_, ok := defaultTenantStore.userTenantRole(tenantID, userID)
 	return ok
 }
 
 func (d deps) userCanManageTenant(userID int64, isPlatformAdmin bool, tenantID string) bool {
+	if isUnavailableTenantID(tenantID) {
+		return false
+	}
 	if !authRequired() || isPlatformAdmin {
 		return true
 	}
@@ -587,11 +705,18 @@ func (d deps) userCanManageTenant(userID int64, isPlatformAdmin bool, tenantID s
 }
 
 func (d deps) visibleProjectIDSetForRequest(r *http.Request) map[string]bool {
-	activeTID := d.currentActiveTenant(r)
 	out := make(map[string]bool)
+	activeTID := d.currentActiveTenant(r)
+	if activeTID == "" || isUnavailableTenantID(activeTID) {
+		return out
+	}
+	snap, err := defaultTenantStore.snapshot()
+	if err != nil {
+		return out
+	}
 	if !authRequired() || d.isPlatformAdmin(r) {
 		for _, p := range d.repo.Projects() {
-			if defaultTenantStore.projectTenant(p.ID) == activeTID {
+			if snap.projectTenant(p.ID) == activeTID {
 				out[p.ID] = true
 			}
 		}
@@ -602,7 +727,7 @@ func (d deps) visibleProjectIDSetForRequest(r *http.Request) map[string]bool {
 		return out
 	}
 	for _, p := range d.repo.Projects() {
-		if defaultTenantStore.projectTenant(p.ID) == activeTID && d.projectMemberReads(p.ID, u.ID) {
+		if snap.projectTenant(p.ID) == activeTID && d.projectMemberReads(p.ID, u.ID) {
 			out[p.ID] = true
 		}
 	}
@@ -614,12 +739,16 @@ func (d deps) visibleProjectsForRequest(r *http.Request, all []domain.Project) [
 		return all
 	}
 	activeTID := d.currentActiveTenant(r)
-	if activeTID == "" {
+	if activeTID == "" || isUnavailableTenantID(activeTID) {
+		return []domain.Project{}
+	}
+	snap, err := defaultTenantStore.snapshot()
+	if err != nil {
 		return []domain.Project{}
 	}
 	out := make([]domain.Project, 0, len(all))
 	for _, p := range all {
-		if defaultTenantStore.projectTenant(p.ID) == activeTID {
+		if snap.projectTenant(p.ID) == activeTID {
 			out = append(out, p)
 		}
 	}
@@ -631,18 +760,22 @@ func (d deps) visibleWorkflowsForRequest(r *http.Request, all []domain.WorkflowD
 		return all
 	}
 	activeTID := d.currentActiveTenant(r)
-	if activeTID == "" {
+	if activeTID == "" || isUnavailableTenantID(activeTID) {
+		return []domain.WorkflowDefinition{}
+	}
+	snap, err := defaultTenantStore.snapshot()
+	if err != nil {
 		return []domain.WorkflowDefinition{}
 	}
 	out := make([]domain.WorkflowDefinition, 0, len(all))
 	for _, wf := range all {
 		if wf.Generic || isCanonicalPresetWorkflowID(wf.ID) {
-			if defaultTenantStore.presetSOPEnabledInTenant(activeTID, wf.ID) {
+			if snap.presetSOPEnabled(activeTID, wf.ID) {
 				out = append(out, wf)
 			}
 			continue
 		}
-		if defaultTenantStore.workflowTenant(wf) == activeTID {
+		if snap.workflowTenant(wf) == activeTID {
 			out = append(out, wf)
 		}
 	}
@@ -710,6 +843,10 @@ func (h *webuddyEnvHandlers) buildTenantSummaries(r *http.Request) ([]tenantSumm
 		defaultTenantStore.ensureUserTenantMembership(uid, user.LoginName, isAdmin, h.userHasDefaultTenantProject(uid))
 	}
 	activeTID := h.currentActiveTenant(r)
+	snap, snapErr := defaultTenantStore.snapshot()
+	if snapErr != nil || isUnavailableTenantID(activeTID) {
+		return []tenantSummaryDTO{}, activeTID
+	}
 
 	userMap := make(map[int64]domain.User)
 	for _, u := range h.repo.Users() {
@@ -717,16 +854,13 @@ func (h *webuddyEnvHandlers) buildTenantSummaries(r *http.Request) ([]tenantSumm
 	}
 	projCounts := make(map[string]int)
 	for _, p := range h.repo.Projects() {
-		projCounts[defaultTenantStore.projectTenant(p.ID)]++
+		projCounts[snap.projectTenant(p.ID)]++
 	}
 
-	defaultTenantStore.ensureLoaded()
-	defaultTenantStore.mu.RLock()
-	tenants := make([]Tenant, 0, len(defaultTenantStore.state.Tenants))
-	for _, t := range defaultTenantStore.state.Tenants {
+	tenants := make([]Tenant, 0, len(snap.Tenants))
+	for _, t := range snap.Tenants {
 		tenants = append(tenants, t)
 	}
-	defaultTenantStore.mu.RUnlock()
 
 	sort.Slice(tenants, func(i, j int) bool {
 		if tenants[i].ID == DefaultTenantID {

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -11,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"agentflow/internal/auth"
 	"agentflow/internal/domain"
 	"agentflow/internal/engine"
 	"agentflow/internal/repo"
@@ -254,6 +257,11 @@ func TestADEPlatformStoresOneTimeLegacyImport(t *testing.T) {
 	checkADEError(t, os.WriteFile(tenants, fixed, 0600))
 	assertADERecords(t, r)
 	assertMissing()
+	// Runtime writes must NOT implicitly migrate valid local legacy files into SQL before operator import.
+	if err := defaultTenantStore.bindProjectTenant("unmigrated-proj", "team"); err == nil {
+		t.Fatal("expected runtime write to refuse implicit migration of unmigrated legacy snapshot")
+	}
+	assertMissing()
 	checkADEError(t, ImportLegacyADEPlatformStates(db))
 	for _, f := range files {
 		raw, found, err := db.PlatformState.Load(f.ns)
@@ -361,13 +369,17 @@ func TestADEPlatformStoresLegacyErrorsAndMCPFallback(t *testing.T) {
 	if _, err := os.Stat(p); !os.IsNotExist(err) {
 		t.Fatalf("unexpected MCP copy: %v", err)
 	}
-	// First mutation must carry the read-only home fallback into SQL.
+	// Runtime writes must NOT implicitly migrate the legacy file into SQL before operator import.
 	defaultMCPv2Store.recordAudit(mcpAuditEntry{})
-	if _, found, err := db.PlatformState.Load("mcp_v2"); err != nil || !found {
-		t.Fatalf("audit did not create MCP namespace: %v", err)
+	if _, found, err := db.PlatformState.Load("mcp_v2"); err != nil || found {
+		t.Fatalf("audit implicitly migrated legacy MCP file before operator import: found=%v err=%v", found, err)
 	}
+	checkADEError(t, os.Remove(bad))
+	checkADEError(t, os.WriteFile(defaultSharedKBStore.path, []byte(`[]`), 0o600))
+	checkADEError(t, ImportLegacyADEPlatformStates(db))
+	defaultMCPv2Store.recordAudit(mcpAuditEntry{})
 	if got := defaultMCPv2Store.getTokenPolicy("token").Scopes; !reflect.DeepEqual(got, []string{"read"}) {
-		t.Fatalf("lost policy on first write: %v", got)
+		t.Fatalf("lost policy after explicit import + audit write: %v", got)
 	}
 	checkADEError(t, db.DB.Exec("UPDATE ade_platform_states SET payload = ? WHERE namespace = ?", "{", "mcp_v2").Error)
 	BindADEPlatformStateRepo(db)
@@ -593,7 +605,7 @@ func TestADEPlatformStoresBindDoesNotSeed(t *testing.T) {
 	}
 }
 
-func TestADEPlatformLegacyFallbackOnFirstMutation(t *testing.T) {
+func TestADEPlatformLegacyFallbackRequiresExplicitImportBeforeWrite(t *testing.T) {
 	dir := isolateADEStores(t)
 	db := openADEStore(t, filepath.Join(t.TempDir(), "fallback.db"))
 	BindADEPlatformStateRepo(db)
@@ -606,10 +618,17 @@ func TestADEPlatformLegacyFallbackOnFirstMutation(t *testing.T) {
 		}
 	}
 	t.Setenv("AGENTFLOW_LEGACY_JSON_FALLBACK", "")
+	if err := defaultGovStore.setUserRecord(2, UserRBACRecord{Role: "member"}); err == nil {
+		t.Fatal("expected runtime write to refuse implicit migration of unmigrated legacy RBAC file")
+	}
+	if _, found, err := db.PlatformState.Load("user_rbac"); err != nil || found {
+		t.Fatalf("runtime write implicitly migrated legacy RBAC file: found=%v err=%v", found, err)
+	}
+	checkADEError(t, ImportLegacyADEPlatformStates(db))
 	checkADEError(t, defaultGovStore.setUserRecord(2, UserRBACRecord{Role: "member"}))
 	t.Setenv("AGENTFLOW_LEGACY_JSON_FALLBACK", "off")
 	if rec, ok := defaultGovStore.getUserRecord(1); !ok || !rec.Disabled {
-		t.Fatal("first write lost legacy user")
+		t.Fatal("explicit import + write lost legacy user")
 	}
 	checkADEError(t, os.WriteFile(defaultSharedKBStore.path, []byte("null"), 0600))
 	_, err := defaultSharedKBStore.upsert(adeRecords().Item)
@@ -731,5 +750,67 @@ func TestADEPlatformStoresMergeIndependentEdits(t *testing.T) {
 	checkADEError(t, rollback())
 	if items := kb.list("team", "", ""); len(items) != 1 || items[0].ID != "other" {
 		t.Fatalf("rollback changed unrelated items: %+v", items)
+	}
+}
+
+func TestADEPlatformTenantLoadFailureNeverLeaksProjectsOrWorkflows(t *testing.T) {
+	dir := isolateADEStores(t)
+	t.Setenv("AGENTFLOW_AUTH_REQUIRED", "1")
+	t.Setenv("AGENTFLOW_SESSION_SECRET", "tenant-fail-closed-isolation-secret")
+
+	db := openADEStore(t, filepath.Join(t.TempDir(), "tenant-fail-closed.db"))
+	srv := New(db, engine.New(db, runtime.NewManager(filepath.Join(dir, "ws"))), tracker.NewService(), "", "")
+
+	alice, err := db.CreateLocalAccount("alice_fc", "pass-123456", false)
+	checkADEError(t, err)
+	bob, err := db.CreateLocalAccount("bob_fc", "pass-123456", false)
+	checkADEError(t, err)
+
+	tidAlice := defaultTenantStore.ensurePersonalTenantForUser(alice.ID, alice.LoginName)
+	tidBob := defaultTenantStore.ensurePersonalTenantForUser(bob.ID, bob.LoginName)
+	checkADEError(t, db.PutProject(domain.Project{ID: "proj-alice-private", Key: "PA", Name: "Alice Secret", OwnerID: alice.ID}))
+	checkADEError(t, db.PutProject(domain.Project{ID: "proj-bob-private", Key: "PB", Name: "Bob Secret", OwnerID: bob.ID}))
+	checkADEError(t, defaultTenantStore.bindProjectTenant("proj-alice-private", tidAlice))
+	checkADEError(t, defaultTenantStore.bindProjectTenant("proj-bob-private", tidBob))
+	checkADEError(t, db.PutWorkflow(domain.WorkflowDefinition{ID: "wf-bob-private", Name: "Bob Custom SOP", ProjectID: "proj-bob-private"}))
+	checkADEError(t, defaultTenantStore.bindWorkflowTenant("wf-bob-private", tidBob))
+
+	authClient := auth.NewClient(auth.Config{SessionSecret: "tenant-fail-closed-isolation-secret"})
+	tok, err := authClient.SignUser(&auth.User{ID: alice.ID, LoginName: alice.LoginName, AuthTime: time.Now().UTC()})
+	checkADEError(t, err)
+	aliceCookie := &http.Cookie{Name: authCookieName, Value: tok}
+
+	// Corrupt tenant state in SQL: currentActiveTenant and projectTenant/workflowTenant
+	// must NEVER match each other via a shared unavailable sentinel.
+	checkADEError(t, db.PlatformState.Save("tenants", []byte(`"corrupt"`)))
+
+	reqProj := httptest.NewRequest(http.MethodGet, "/api/projects", nil)
+	reqProj.AddCookie(aliceCookie)
+	recProj := httptest.NewRecorder()
+	srv.ServeHTTP(recProj, reqProj)
+	if recProj.Code != http.StatusOK {
+		t.Fatalf("GET /api/projects status = %d, body = %s", recProj.Code, recProj.Body.String())
+	}
+	var visibleProjs []domain.Project
+	checkADEError(t, json.Unmarshal(recProj.Body.Bytes(), &visibleProjs))
+	if len(visibleProjs) != 0 {
+		t.Fatalf("expected 0 visible projects when tenant state fails to load, leaked: %+v", visibleProjs)
+	}
+
+	reqWF := httptest.NewRequest(http.MethodGet, "/api/workflows", nil)
+	reqWF.AddCookie(aliceCookie)
+	recWF := httptest.NewRecorder()
+	srv.ServeHTTP(recWF, reqWF)
+	if strings.Contains(recWF.Body.String(), "wf-bob-private") {
+		t.Fatalf("leaked cross-tenant workflow when tenant state unavailable: %s", recWF.Body.String())
+	}
+
+	reqCreate := httptest.NewRequest(http.MethodPost, "/api/projects", strings.NewReader(`{"id":"proj-new","name":"Should Fail Closed"}`))
+	reqCreate.Header.Set("Content-Type", "application/json")
+	reqCreate.AddCookie(aliceCookie)
+	recCreate := httptest.NewRecorder()
+	srv.ServeHTTP(recCreate, reqCreate)
+	if recCreate.Code != http.StatusServiceUnavailable {
+		t.Fatalf("POST /api/projects must fail closed (503) when tenant state unavailable, got %d: %s", recCreate.Code, recCreate.Body.String())
 	}
 }

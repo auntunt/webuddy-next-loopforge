@@ -54,8 +54,16 @@ func (h *projectsHandlers) projects(c *gin.Context) {
 				return
 			}
 			activeTenant := h.currentActiveTenant(r)
+			if isUnavailableTenantID(activeTenant) {
+				c.JSON(http.StatusServiceUnavailable, gin.H{"error": "租户状态暂不可用，请稍后重试"})
+				return
+			}
 			if exists {
 				projTenant := defaultTenantStore.projectTenant(existing.ID)
+				if isUnavailableTenantID(projTenant) {
+					c.JSON(http.StatusServiceUnavailable, gin.H{"error": "租户状态暂不可用，请稍后重试"})
+					return
+				}
 				if projTenant != activeTenant {
 					// Cross-tenant duplicate project ID (active or archived, POST or PUT,
 					// including platform admins operating from a different active space):
