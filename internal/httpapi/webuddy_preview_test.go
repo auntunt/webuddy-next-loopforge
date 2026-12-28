@@ -2053,10 +2053,20 @@ assert.deepEqual(calls,[
 		return string(raw)
 	}
 	js := rewrite("application/javascript", source)
-	const visible = `<p>location.href = '/body'; window.location = dynamicPath;</p><button onclick="location.href=dynamicPath">Go</button>`
-	html := rewrite("text/html", "<head></head>"+visible+`<script type="module">`+source+"</script>")
-	if !strings.Contains(html, visible) || !strings.Contains(html, `<script type="module">`+js+"</script>") {
-		t.Fatalf("incorrect script boundaries: %s", html)
+	const visibleText = `<p>location.href = '/body'; window.location = dynamicPath;</p>`
+	const inlineHandlers = `<button onclick="location.href=dynamicPath">Go</button>` +
+		`<button onclick="location.assign('/login')">Login</button>` +
+		`<button onclick="if (1 > 0) window.location.replace('/dash')">Dash</button>` +
+		`<form action="/submit" onsubmit='fetch("/api/submit"); location = "/done"'></form>` +
+		`<span data-example="location.assign('/keep-data-attr')"></span>`
+	const wantInlineHandlers = `<button onclick="globalThis.__wbLocOf(location).href=dynamicPath">Go</button>` +
+		`<button onclick="location.assign('` + prefix + `/login')">Login</button>` +
+		`<button onclick="if (1 > 0) window.location.replace('` + prefix + `/dash')">Dash</button>` +
+		`<form action="` + prefix + `/submit" onsubmit='fetch("` + prefix + `/api/submit"); location = globalThis.__wbSetLoc(location, "/done")'></form>` +
+		`<span data-example="location.assign('/keep-data-attr')"></span>`
+	htmlOut := rewrite("text/html", "<head></head>"+visibleText+inlineHandlers+`<script type="module">`+source+"</script>")
+	if !strings.Contains(htmlOut, visibleText) || !strings.Contains(htmlOut, wantInlineHandlers) || !strings.Contains(htmlOut, `<script type="module">`+js+"</script>") {
+		t.Fatalf("incorrect HTML/inline-handler/script rewrite:\n%s", htmlOut)
 	}
 	shim := strings.TrimSuffix(strings.TrimPrefix(buildCandidatePreviewShim("cand", prefix, "test-session"), "<script>"), "</script>")
 	if out, err := exec.Command(node, "-e", setup+shim+"\n"+js+assertions, prefix).CombinedOutput(); err != nil {

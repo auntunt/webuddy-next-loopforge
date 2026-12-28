@@ -120,7 +120,7 @@ func (s *selfHealStore) List() []SelfHealIncident {
 	return out
 }
 
-func (s *selfHealStore) MarkReviewed(id, reviewer, note string) (SelfHealIncident, bool) {
+func (s *selfHealStore) MarkReviewedChecked(id, reviewer, note string) (SelfHealIncident, bool, error) {
 	var reviewed SelfHealIncident
 	err := s.mutate(func(items *[]SelfHealIncident) error {
 		for i := range *items {
@@ -138,10 +138,18 @@ func (s *selfHealStore) MarkReviewed(id, reviewer, note string) (SelfHealInciden
 		}
 		return os.ErrNotExist
 	})
-	if err != nil {
-		return SelfHealIncident{}, false
+	if err == os.ErrNotExist {
+		return SelfHealIncident{}, false, nil
 	}
-	return reviewed, true
+	if err != nil {
+		return SelfHealIncident{}, false, err
+	}
+	return reviewed, true, nil
+}
+
+func (s *selfHealStore) MarkReviewed(id, reviewer, note string) (SelfHealIncident, bool) {
+	reviewed, ok, _ := s.MarkReviewedChecked(id, reviewer, note)
+	return reviewed, ok
 }
 
 // runSelfHealScan inspects repositories (scoped to visibleProjects if non-nil)
@@ -273,7 +281,11 @@ func (h *webuddyEnvHandlers) reviewSelfHealIncident(c *gin.Context) {
 		ReviewNote string `json:"reviewNote"`
 	}
 	_ = decodeLimit(c, &body, 16<<10)
-	updated, ok := defaultSelfHealStore.MarkReviewed(id, reviewer, body.ReviewNote)
+	updated, ok, err := defaultSelfHealStore.MarkReviewedChecked(id, reviewer, body.ReviewNote)
+	if err != nil {
+		writeADEMutationError(c, err)
+		return
+	}
 	if !ok {
 		c.JSON(http.StatusNotFound, gin.H{"error": "未找到该复盘记录"})
 		return

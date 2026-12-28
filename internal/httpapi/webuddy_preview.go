@@ -456,10 +456,10 @@ func (h *webuddyEnvHandlers) previewStop(c *gin.Context) {
 	c.JSON(http.StatusOK, defaultPreviewMgr.status(pid, projName))
 }
 
-var htmlRootAttrRe = regexp.MustCompile(`(?i)(\b(?:href|src|action)\s*=\s*["'])(/(?:[^/"'][^"']*)?["'])`)
 var headOpenTagRe = regexp.MustCompile(`(?i)<head\b[^>]*>`)
-var scriptBodyRe = regexp.MustCompile(`(?is)(<script\b[^>]*>)(.*?)(</script\s*>)`)
-var htmlTagRe = regexp.MustCompile(`(?is)<[a-z][^>]*>`)
+var scriptBodyRe = regexp.MustCompile(`(?is)(<script\b(?:[^>"']|"[^"]*"|'[^']*')*>)(.*?)(</script\s*>)`)
+var htmlTagRe = regexp.MustCompile(`(?is)<[a-z](?:[^>"']|"[^"]*"|'[^']*')*>`)
+var htmlAttrRe = regexp.MustCompile(`(?is)(\s+)([a-zA-Z_:][-a-zA-Z0-9_:.]*)(\s*=\s*)(?:"([^"]*)"|'([^']*)')`)
 var jsNavLHS = regexp.MustCompile(`(?:^|[^.\w$])((?:(?:window|self|globalThis)\.)?location)(\.(?:(?:assign|replace)\s*\(|href\s*=)|\s*=)`)
 func prevJSCodePos(src string, pos int, spans []byte) int {
 	for k := pos - 1; k >= 0; k-- {
@@ -754,6 +754,105 @@ func rewriteRootMatch(re *regexp.Regexp, src, prefix string) string {
 		}
 		return sub[1] + prefix + sub[2]
 	})
+}
+
+func isRootPathUnprefixed(val, prefix string) bool {
+	if !strings.HasPrefix(val, "/") || strings.HasPrefix(val, "//") {
+		return false
+	}
+	return val != prefix && !strings.HasPrefix(val, prefix+"/") && !strings.HasPrefix(val, prefix+"?") && !strings.HasPrefix(val, prefix+"#")
+}
+
+func rewriteHTMLTagPreviewSubpath(tag, prefix string) string {
+	matches := htmlAttrRe.FindAllStringSubmatchIndex(tag, -1)
+	if len(matches) == 0 {
+		return tag
+	}
+	var buf strings.Builder
+	last := 0
+	for _, m := range matches {
+		if len(m) < 12 {
+			continue
+		}
+		name := tag[m[4]:m[5]]
+		attrLower := strings.ToLower(name)
+		var quote byte
+		var valStart, valEnd int
+		if m[8] >= 0 {
+			quote = '"'
+			valStart, valEnd = m[8], m[9]
+		} else if m[10] >= 0 {
+			quote = '\''
+			valStart, valEnd = m[10], m[11]
+		} else {
+			continue
+		}
+		val := tag[valStart:valEnd]
+		newVal := val
+		switch attrLower {
+		case "href", "src", "action", "formaction", "poster":
+			if isRootPathUnprefixed(val, prefix) {
+				newVal = prefix + val
+			}
+		default:
+			if len(attrLower) >= 3 && strings.HasPrefix(attrLower, "on") {
+				hadEntities := strings.Contains(val, "&")
+				decoded := val
+				if hadEntities {
+					decoded = html.UnescapeString(val)
+				}
+				rewritten := rewriteJSRootNavStatic(decoded, prefix)
+				if rewritten != decoded {
+					if hadEntities {
+						rewritten = strings.ReplaceAll(rewritten, "&", "&amp;")
+					}
+					if quote == '"' {
+						rewritten = strings.ReplaceAll(rewritten, `"`, "&quot;")
+					} else {
+						rewritten = strings.ReplaceAll(rewritten, `'`, "&#39;")
+					}
+					newVal = rewritten
+				}
+			}
+		}
+		if newVal == val {
+			continue
+		}
+		buf.WriteString(tag[last:valStart])
+		buf.WriteString(newVal)
+		last = valEnd
+	}
+	if last == 0 {
+		return tag
+	}
+	buf.WriteString(tag[last:])
+	return buf.String()
+}
+
+func rewriteHTMLPreviewSubpath(src, prefix string) string {
+	rewriteTags := func(chunk string) string {
+		return htmlTagRe.ReplaceAllStringFunc(chunk, func(tag string) string {
+			return rewriteHTMLTagPreviewSubpath(tag, prefix)
+		})
+	}
+	scripts := scriptBodyRe.FindAllStringSubmatchIndex(src, -1)
+	if len(scripts) == 0 {
+		return rewriteTags(src)
+	}
+	var buf strings.Builder
+	last := 0
+	for _, m := range scripts {
+		if len(m) < 8 {
+			continue
+		}
+		buf.WriteString(rewriteTags(src[last:m[0]]))
+		buf.WriteString(rewriteHTMLTagPreviewSubpath(src[m[2]:m[3]], prefix))
+		buf.WriteString(rewriteJSRootNavStatic(src[m[4]:m[5]], prefix))
+		buf.WriteString(src[m[6]:m[7]])
+		last = m[1]
+	}
+	buf.WriteString(rewriteTags(src[last:]))
+	return buf.String()
 }
 
 const (
@@ -3804,11 +3903,7 @@ func rewritePreviewSubpathResponse(resp *http.Response, candidateID, prefix, sid
 	}
 	src := string(body)
 	if isHTML {
-		src = htmlTagRe.ReplaceAllStringFunc(src, func(tag string) string { return rewriteRootMatch(htmlRootAttrRe, tag, prefix) })
-		src = scriptBodyRe.ReplaceAllStringFunc(src, func(script string) string {
-			parts := scriptBodyRe.FindStringSubmatch(script)
-			return parts[1] + rewriteJSRootNavStatic(parts[2], prefix) + parts[3]
-		})
+		src = rewriteHTMLPreviewSubpath(src, prefix)
 
 		shim := buildCandidatePreviewShim(candidateID, prefix, sid)
 		idx := 0

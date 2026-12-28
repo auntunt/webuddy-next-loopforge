@@ -532,6 +532,13 @@ func (h *workItemsHandlers) upsertProjectWorkspaceSpec(c *gin.Context) {
 		}
 	}
 	specTenantID := defaultTenantStore.projectTenant(pid)
+	if isUnavailableTenantID(specTenantID) {
+		if newSnapshotPath != "" {
+			_ = os.Remove(newSnapshotPath)
+		}
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "租户状态暂不可用"})
+		return
+	}
 
 	// Atomically read-modify-write inside a locked DB transaction so concurrent updates never revert BaselineSnapshotPath.
 	saved, prevSnapshotPath, err := h.repo.UpdateProjectWorkspaceSpecTx(pid, func(spec *domain.ProjectWorkspaceSpec, found bool) error {
@@ -903,9 +910,15 @@ func (h *workItemsHandlers) createCheckpoint(c *gin.Context) {
 	cloneURL := nonEmptyStr(in.RepoCloneURL, spec.RepoCloneURL)
 	baseBranch := nonEmptyStr(in.BaseBranch, spec.BaseBranch)
 
+	cpTenantID := defaultTenantStore.projectTenant(pid)
+	if isUnavailableTenantID(cpTenantID) {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "租户状态暂不可用"})
+		return
+	}
+
 	cp, err := h.repo.CreateWorkCheckpointWithHandoffTx(domain.WorkCheckpoint{
 		ID:                    cpID,
-		TenantID:              defaultTenantStore.projectTenant(pid),
+		TenantID:              cpTenantID,
 		ProjectID:             pid,
 		WorkItemID:            wiID,
 		ParentCheckpointID:    strings.TrimSpace(in.ParentCheckpointID),

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"archive/tar"
 	"archive/zip"
+	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
@@ -45,12 +46,16 @@ type UserRBACRecord struct {
 }
 
 type governanceStore struct {
-	mu      sync.RWMutex
-	policy  PlatformPolicy
-	users   map[int64]UserRBACRecord
-	loaded  bool
-	loadErr error
-	baseDir string
+	mu              sync.RWMutex
+	policy          PlatformPolicy
+	users           map[int64]UserRBACRecord
+	loaded          bool
+	loadErr         error
+	loadedPolicyRaw []byte
+	hasPolicyCache  bool
+	loadedUsersRaw  []byte
+	hasUsersCache   bool
+	baseDir         string
 }
 
 var defaultGovStore = &governanceStore{}
@@ -60,6 +65,10 @@ func (g *governanceStore) resetForTest(baseDir string) {
 	defer g.mu.Unlock()
 	g.loaded = false
 	g.loadErr = nil
+	g.loadedPolicyRaw = nil
+	g.hasPolicyCache = false
+	g.loadedUsersRaw = nil
+	g.hasUsersCache = false
 	g.policy = PlatformPolicy{}
 	g.users = nil
 	g.baseDir = strings.TrimSpace(baseDir)
@@ -98,28 +107,105 @@ func (g *governanceStore) resolvedBaseDir() string {
 	return home
 }
 
-func (g *governanceStore) ensureLoadedLocked() {
-	if g.loaded && adePlatformStateRepo() == nil {
-		return
-	}
-	baseDir := g.resolvedBaseDir()
-	p, policyErr := decodeADEPlatformState[*PlatformPolicy]("platform_policy", filepath.Join(baseDir, ".webuddy-platform-policy.json"))
-	if policyErr != nil {
-		g.policy = failClosedPlatformPolicy()
+func (g *governanceStore) loadPolicyLocked() (PlatformPolicy, error) {
+	path := filepath.Join(g.resolvedBaseDir(), ".webuddy-platform-policy.json")
+	var p *PlatformPolicy
+	var err error
+	if ps := adePlatformStateRepo(); ps != nil {
+		raw, found, loadErr := ps.Load("platform_policy")
+		if loadErr != nil {
+			g.loadErr = loadErr
+			g.loaded = false
+			g.hasPolicyCache = false
+			g.loadedPolicyRaw = nil
+			g.policy = failClosedPlatformPolicy()
+			return g.policy, loadErr
+		}
+		if found {
+			if g.hasPolicyCache && bytes.Equal(raw, g.loadedPolicyRaw) {
+				return g.policy, nil
+			}
+			p, err = decodeADESnapshot[*PlatformPolicy]("platform_policy", raw)
+			if err == nil {
+				g.loadedPolicyRaw = append(g.loadedPolicyRaw[:0], raw...)
+				g.hasPolicyCache = true
+			}
+		} else {
+			g.loadedPolicyRaw = nil
+			g.hasPolicyCache = false
+			p, err = legacySnapshot[*PlatformPolicy]("platform_policy", path)
+		}
 	} else {
-		if p == nil {
-			p = &PlatformPolicy{AllowLooseProjects: true, AllowArchiveUpload: true}
-		}
-		if p.DefaultUserRole == "" {
-			p.DefaultUserRole = "member"
-		}
-		g.policy = *p
+		p, err = decodeADEPlatformState[*PlatformPolicy]("platform_policy", path)
 	}
-	users, usersErr := decodeADEPlatformState[map[int64]UserRBACRecord]("user_rbac", filepath.Join(baseDir, ".webuddy-user-rbac.json"))
+	if err != nil {
+		g.loadErr = err
+		g.loaded = false
+		g.hasPolicyCache = false
+		g.loadedPolicyRaw = nil
+		g.policy = failClosedPlatformPolicy()
+		return g.policy, err
+	}
+	if p == nil {
+		p = &PlatformPolicy{AllowLooseProjects: true, AllowArchiveUpload: true}
+	}
+	if p.DefaultUserRole == "" {
+		p.DefaultUserRole = "member"
+	}
+	g.policy = *p
+	return g.policy, nil
+}
+
+func (g *governanceStore) loadUsersLocked() (map[int64]UserRBACRecord, error) {
+	path := filepath.Join(g.resolvedBaseDir(), ".webuddy-user-rbac.json")
+	var users map[int64]UserRBACRecord
+	var err error
+	if ps := adePlatformStateRepo(); ps != nil {
+		raw, found, loadErr := ps.Load("user_rbac")
+		if loadErr != nil {
+			g.loadErr = loadErr
+			g.loaded = false
+			g.hasUsersCache = false
+			g.loadedUsersRaw = nil
+			return nil, loadErr
+		}
+		if found {
+			if g.hasUsersCache && g.users != nil && bytes.Equal(raw, g.loadedUsersRaw) {
+				return g.users, nil
+			}
+			users, err = decodeADESnapshot[map[int64]UserRBACRecord]("user_rbac", raw)
+			if err == nil {
+				g.loadedUsersRaw = append(g.loadedUsersRaw[:0], raw...)
+				g.hasUsersCache = true
+			}
+		} else {
+			g.loadedUsersRaw = nil
+			g.hasUsersCache = false
+			users, err = legacySnapshot[map[int64]UserRBACRecord]("user_rbac", path)
+		}
+	} else {
+		users, err = decodeADEPlatformState[map[int64]UserRBACRecord]("user_rbac", path)
+	}
+	if err != nil {
+		g.loadErr = err
+		g.loaded = false
+		g.hasUsersCache = false
+		g.loadedUsersRaw = nil
+		return nil, err
+	}
 	if users == nil {
 		users = make(map[int64]UserRBACRecord)
 	}
 	g.users = users
+	return g.users, nil
+}
+
+func (g *governanceStore) ensureLoadedLocked() {
+	if g.loaded && adePlatformStateRepo() == nil {
+		return
+	}
+	_, policyErr := g.loadPolicyLocked()
+	_, usersErr := g.loadUsersLocked()
 	g.loadErr = errors.Join(policyErr, usersErr)
 	g.loaded = g.loadErr == nil
 }
@@ -128,21 +214,8 @@ func (g *governanceStore) getPolicy() PlatformPolicy {
 	if adePlatformStateRepo() != nil {
 		g.mu.Lock()
 		defer g.mu.Unlock()
-		p, err := decodeADEPlatformState[*PlatformPolicy]("platform_policy", filepath.Join(g.resolvedBaseDir(), ".webuddy-platform-policy.json"))
-		if err != nil {
-			g.loadErr = err
-			g.loaded = false
-			g.policy = failClosedPlatformPolicy()
-			return g.policy
-		}
-		if p == nil {
-			p = &PlatformPolicy{AllowLooseProjects: true, AllowArchiveUpload: true}
-		}
-		if p.DefaultUserRole == "" {
-			p.DefaultUserRole = "member"
-		}
-		g.policy = *p
-		return g.policy
+		pol, _ := g.loadPolicyLocked()
+		return pol
 	}
 	g.ensureLoaded()
 	g.mu.RLock()
@@ -183,25 +256,48 @@ func (g *governanceStore) updatePolicy(update func(*PlatformPolicy)) (PlatformPo
 	if err != nil {
 		return PlatformPolicy{}, err
 	}
+	g.hasPolicyCache = false
+	g.loadedPolicyRaw = nil
 	g.policy = *current
 	return g.policy, nil
+}
+
+func (g *governanceStore) getUsersSnapshotChecked() (map[int64]UserRBACRecord, error) {
+	if adePlatformStateRepo() != nil {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		users, err := g.loadUsersLocked()
+		if err != nil {
+			return nil, err
+		}
+		cp := make(map[int64]UserRBACRecord, len(users))
+		for k, v := range users {
+			cp[k] = v
+		}
+		return cp, nil
+	}
+	g.ensureLoaded()
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if g.loadErr != nil {
+		return nil, g.loadErr
+	}
+	cp := make(map[int64]UserRBACRecord, len(g.users))
+	for k, v := range g.users {
+		cp[k] = v
+	}
+	return cp, nil
 }
 
 func (g *governanceStore) getUserRecordChecked(userID int64) (UserRBACRecord, bool, error) {
 	if adePlatformStateRepo() != nil {
 		g.mu.Lock()
 		defer g.mu.Unlock()
-		users, err := decodeADEPlatformState[map[int64]UserRBACRecord]("user_rbac", filepath.Join(g.resolvedBaseDir(), ".webuddy-user-rbac.json"))
+		users, err := g.loadUsersLocked()
 		if err != nil {
-			g.loadErr = err
-			g.loaded = false
 			return failClosedUserRBAC(), true, err
 		}
-		if users == nil {
-			users = make(map[int64]UserRBACRecord)
-		}
-		g.users = users
-		rec, ok := g.users[userID]
+		rec, ok := users[userID]
 		return rec, ok, nil
 	}
 	g.ensureLoaded()
@@ -235,7 +331,7 @@ func (g *governanceStore) updateUserRecord(userID int64, update func(*UserRBACRe
 			return g.loadErr
 		}
 	}
-	return mutateADEPlatformState("user_rbac", filepath.Join(g.resolvedBaseDir(), ".webuddy-user-rbac.json"), &g.users, func(users *map[int64]UserRBACRecord) error {
+	err := mutateADEPlatformState("user_rbac", filepath.Join(g.resolvedBaseDir(), ".webuddy-user-rbac.json"), &g.users, func(users *map[int64]UserRBACRecord) error {
 		if *users == nil {
 			*users = make(map[int64]UserRBACRecord)
 		}
@@ -244,6 +340,11 @@ func (g *governanceStore) updateUserRecord(userID int64, update func(*UserRBACRe
 		(*users)[userID] = rec
 		return nil
 	})
+	if err == nil {
+		g.hasUsersCache = false
+		g.loadedUsersRaw = nil
+	}
+	return err
 }
 
 func writeAtomicJSON(path string, v any) error {
@@ -331,10 +432,15 @@ func (h *usersHandlers) platformRBACUsers(c *gin.Context) {
 	}
 	projects := h.repo.Projects()
 	pol := defaultGovStore.getPolicy()
+	rbacUsers, rbacErr := defaultGovStore.getUsersSnapshotChecked()
+	if rbacErr != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "用户权限状态暂不可用"})
+		return
+	}
 
 	out := make([]rbacUserSummary, 0, len(accounts))
 	for _, acc := range accounts {
-		rec, hasRec := defaultGovStore.getUserRecord(acc.UserID)
+		rec, hasRec := rbacUsers[acc.UserID]
 		role := pol.DefaultUserRole
 		if hasRec && rec.Role != "" {
 			role = rec.Role

@@ -1094,3 +1094,147 @@ func TestSOPQuickCreateRejectsWithoutOrphanAgentsWhenTenantReserveFails(t *testi
 		t.Fatalf("expected zero workflows persisted on failed sopQuickCreate, before=%d after=%d", beforeWorkflows, got)
 	}
 }
+
+func TestADEPlatformRound5Regressions_SharedKBUnavailableTenant_AutoTestDeleteError_RBACSnapshot(t *testing.T) {
+	dir := isolateADEStores(t)
+	t.Setenv("AGENTFLOW_AUTH_REQUIRED", "1")
+	t.Setenv("AGENTFLOW_SESSION_SECRET", "round5-regressions-secret")
+	t.Setenv("AGENTFLOW_PLATFORM_ADMINS", "admin_r5")
+
+	db := openADEStore(t, filepath.Join(t.TempDir(), "round5.db"))
+	srv := New(db, engine.New(db, runtime.NewManager(filepath.Join(dir, "ws"))), tracker.NewService(), "", "")
+
+	admin, err := db.CreateLocalAccount("admin_r5", "pass-123456", true)
+	checkADEError(t, err)
+	alice, err := db.CreateLocalAccount("alice_r5", "pass-123456", false)
+	checkADEError(t, err)
+
+	authClient := auth.NewClient(auth.Config{SessionSecret: "round5-regressions-secret"})
+	sign := func(u domain.User) *http.Cookie {
+		tok, signErr := authClient.SignUser(&auth.User{ID: u.ID, LoginName: u.LoginName, AuthTime: time.Now().UTC()})
+		checkADEError(t, signErr)
+		return &http.Cookie{Name: authCookieName, Value: tok}
+	}
+	adminCookie := sign(admin)
+
+	// 1. AutoTest deleteCase against an unmigrated legacy snapshot MUST return an HTTP error
+	//    (not HTTP 200 {"ok":true}) because mutateADEPlatformState refuses implicit migration!
+	checkADEError(t, db.PutProject(domain.Project{ID: "proj-r5", Key: "PR5", Name: "Round 5 Project", OwnerID: admin.ID}))
+	autoFile, _ := defaultAutoTestStore.resolvePaths()
+	checkADEError(t, os.MkdirAll(filepath.Dir(autoFile), 0o700))
+	legacyAuto := autoTestStoreData{
+		Cases: []AutoTestCase{{
+			ID:        "tc-unmigrated-1",
+			TenantID:  DefaultTenantID,
+			ProjectID: "proj-r5",
+			Title:     "Unmigrated Login Case",
+		}},
+	}
+	autoRaw, err := json.Marshal(legacyAuto)
+	checkADEError(t, err)
+	checkADEError(t, os.WriteFile(autoFile, autoRaw, 0o600))
+
+	reqDel := httptest.NewRequest(http.MethodDelete, "/api/webuddy/autotest/cases/tc-unmigrated-1", nil)
+	reqDel.AddCookie(adminCookie)
+	recDel := httptest.NewRecorder()
+	srv.ServeHTTP(recDel, reqDel)
+	if recDel.Code < 400 {
+		t.Fatalf("expected DELETE /api/webuddy/autotest/cases/tc-unmigrated-1 to fail before manual SQL cutover, got %d %s", recDel.Code, recDel.Body.String())
+	}
+	if _, stillThere := defaultAutoTestStore.getCase("tc-unmigrated-1"); !stillThere {
+		t.Fatal("case disappeared from read fallback despite failed delete")
+	}
+
+	// Import legacy files and remove unmigrated disk files.
+	checkADEError(t, exportAndApplyManualLegacyTSV(db))
+	checkADEError(t, os.Remove(autoFile))
+
+	// After SQL cutover, DELETE /api/webuddy/autotest/cases/tc-unmigrated-1 succeeds cleanly.
+	reqDelOK := httptest.NewRequest(http.MethodDelete, "/api/webuddy/autotest/cases/tc-unmigrated-1", nil)
+	reqDelOK.AddCookie(adminCookie)
+	recDelOK := httptest.NewRecorder()
+	srv.ServeHTTP(recDelOK, reqDelOK)
+	if recDelOK.Code != http.StatusOK {
+		t.Fatalf("expected DELETE /api/webuddy/autotest/cases/tc-unmigrated-1 to succeed after SQL cutover, got %d %s", recDelOK.Code, recDelOK.Body.String())
+	}
+
+	// 2. SharedKB MUST reject unavailable tenant sentinels when tenant state is corrupt/unavailable,
+	//    preventing syncProjectKBFilesToShared or upsert from writing inaccessible items under __tenant_state_unavailable__.
+	projRepoDir := filepath.Join(t.TempDir(), "proj-r5-repo")
+	kbModulesDir := filepath.Join(projRepoDir, ".tmh", "knowledge", "modules")
+	checkADEError(t, os.MkdirAll(kbModulesDir, 0o755))
+	checkADEError(t, os.WriteFile(filepath.Join(kbModulesDir, "auth.md"), []byte("# Auth Module\n\nDetailed verified authentication architecture documentation for project sync."), 0o644))
+	checkADEError(t, db.PutRepository(domain.Repository{
+		ID:        "repo-r5",
+		ProjectID: "proj-r5",
+		Name:      "proj-r5-repo",
+		LocalPath: projRepoDir,
+	}))
+	checkADEError(t, db.PutProject(domain.Project{
+		ID:                  "proj-r5",
+		Key:                 "PR5",
+		Name:                "Round 5 Project",
+		OwnerID:             admin.ID,
+		DefaultRepositoryID: "repo-r5",
+	}))
+
+	// Corrupt tenants row in SQL so projectTenant("proj-r5") returns tenantStateUnavailableID.
+	checkADEError(t, db.PlatformState.Save("tenants", []byte(`"corrupt-tenants"`)))
+	if _, err := defaultSharedKBStore.upsert(SharedKnowledgeItem{
+		TenantID: tenantStateUnavailableID,
+		Title:    "Should Fail",
+		Content:  "Must not persist under sentinel tenant",
+	}); err == nil {
+		t.Fatal("expected sharedKBStore.upsert to reject tenantStateUnavailableID")
+	}
+	if _, err := defaultSharedKBStore.upsert(SharedKnowledgeItem{
+		TenantID: activeTenantUnavailableID,
+		Title:    "Should Also Fail",
+		Content:  "Must not persist under active sentinel tenant",
+	}); err == nil {
+		t.Fatal("expected sharedKBStore.upsert to reject activeTenantUnavailableID")
+	}
+
+	reqSync := httptest.NewRequest(http.MethodPost, "/api/webuddy/kb/shared/sync-project", strings.NewReader(`{"projectId":"proj-r5"}`))
+	reqSync.Header.Set("Content-Type", "application/json")
+	reqSync.AddCookie(adminCookie)
+	recSync := httptest.NewRecorder()
+	srv.ServeHTTP(recSync, reqSync)
+	if recSync.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected sync-project to reject with 503 when tenant state is unavailable, got %d %s", recSync.Code, recSync.Body.String())
+	}
+	if rawKB, foundKB, loadErr := db.PlatformState.Load("shared_kb"); loadErr != nil || (foundKB && strings.Contains(string(rawKB), "unavailable")) {
+		t.Fatalf("shared_kb persisted sentinel tenant row: found=%v err=%v raw=%s", foundKB, loadErr, rawKB)
+	}
+
+	// Restore valid tenants row.
+	validTenants, err := json.Marshal(tenantStateSnapshot{
+		Tenants: map[string]Tenant{
+			DefaultTenantID: {ID: DefaultTenantID, Name: "Default", Slug: "default", OwnerID: admin.ID, Members: []TenantMember{{UserID: admin.ID, Role: "owner"}}},
+		},
+	})
+	checkADEError(t, err)
+	checkADEError(t, db.PlatformState.Save("tenants", validTenants))
+
+	// 3. Platform RBAC account listing loads one snapshot and fails closed (503) if user_rbac is corrupt.
+	checkADEError(t, defaultGovStore.setUserRecord(alice.ID, UserRBACRecord{
+		Role: "project_creator",
+		Note: "team lead",
+	}))
+	reqRBAC := httptest.NewRequest(http.MethodGet, "/api/platform/rbac/users", nil)
+	reqRBAC.AddCookie(adminCookie)
+	recRBAC := httptest.NewRecorder()
+	srv.ServeHTTP(recRBAC, reqRBAC)
+	if recRBAC.Code != http.StatusOK || !strings.Contains(recRBAC.Body.String(), "project_creator") || !strings.Contains(recRBAC.Body.String(), "team lead") {
+		t.Fatalf("unexpected GET /api/platform/rbac/users response: %d %s", recRBAC.Code, recRBAC.Body.String())
+	}
+
+	checkADEError(t, db.PlatformState.Save("user_rbac", []byte(`"corrupt-rbac"`)))
+	reqRBACBad := httptest.NewRequest(http.MethodGet, "/api/platform/rbac/users", nil)
+	reqRBACBad.AddCookie(adminCookie)
+	recRBACBad := httptest.NewRecorder()
+	srv.ServeHTTP(recRBACBad, reqRBACBad)
+	if recRBACBad.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected GET /api/platform/rbac/users to return 503 on corrupt user_rbac, got %d %s", recRBACBad.Code, recRBACBad.Body.String())
+	}
+}

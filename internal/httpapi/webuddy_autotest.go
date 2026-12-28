@@ -401,6 +401,9 @@ func (s *autoTestStore) getCase(id string) (AutoTestCase, bool) {
 }
 
 func (s *autoTestStore) putCase(tc AutoTestCase) error {
+	if isUnavailableTenantID(tc.TenantID) {
+		return adeMutationError{http.StatusServiceUnavailable, "租户状态暂不可用"}
+	}
 	return s.mutate(func(data *autoTestStoreData) error {
 		if tc.UpdatedAt.IsZero() {
 			tc.UpdatedAt = time.Now().UTC()
@@ -420,7 +423,7 @@ func (s *autoTestStore) putCase(tc AutoTestCase) error {
 	})
 }
 
-func (s *autoTestStore) deleteCase(id string) bool {
+func (s *autoTestStore) deleteCaseChecked(id string) (bool, error) {
 	err := s.mutate(func(data *autoTestStoreData) error {
 		idx := -1
 		for i, c := range data.Cases {
@@ -435,10 +438,24 @@ func (s *autoTestStore) deleteCase(id string) bool {
 		data.Cases = append(data.Cases[:idx], data.Cases[idx+1:]...)
 		return nil
 	})
-	return err == nil
+	if err == os.ErrNotExist {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *autoTestStore) deleteCase(id string) bool {
+	ok, err := s.deleteCaseChecked(id)
+	return err == nil && ok
 }
 
 func (s *autoTestStore) appendRun(r AutoTestRun) error {
+	if isUnavailableTenantID(r.TenantID) {
+		return adeMutationError{http.StatusServiceUnavailable, "租户状态暂不可用"}
+	}
 	return s.mutate(func(data *autoTestStoreData) error {
 		replaced := false
 		for i := range data.Runs {
@@ -1626,7 +1643,15 @@ func (h *webuddyAutoTestHandlers) deleteCase(c *gin.Context) {
 	if _, _, _, permOK := h.resolveTenantAndProject(c, tc.ProjectID, true); !permOK {
 		return
 	}
-	defaultAutoTestStore.deleteCase(tc.ID)
+	deleted, err := defaultAutoTestStore.deleteCaseChecked(tc.ID)
+	if err != nil {
+		writeADEMutationError(c, err)
+		return
+	}
+	if !deleted {
+		c.JSON(http.StatusNotFound, gin.H{"error": "未找到该测试用例"})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 

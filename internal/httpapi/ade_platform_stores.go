@@ -69,6 +69,10 @@ func resetAllADEPlatformStoresForBind() {
 	gov.mu.Lock()
 	gov.loaded = false
 	gov.loadErr = nil
+	gov.loadedPolicyRaw = nil
+	gov.hasPolicyCache = false
+	gov.loadedUsersRaw = nil
+	gov.hasUsersCache = false
 	gov.policy = PlatformPolicy{}
 	gov.users = nil
 	gov.mu.Unlock()

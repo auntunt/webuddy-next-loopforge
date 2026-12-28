@@ -421,6 +421,9 @@ func (s *sharedKBStore) restoreItemsStrict(tenantID string, prevItems []SharedKn
 		return nil
 	}
 	tid := strings.TrimSpace(tenantID)
+	if isUnavailableTenantID(tid) {
+		return adeMutationError{http.StatusServiceUnavailable, "租户状态暂不可用"}
+	}
 	if tid == "" {
 		tid = DefaultTenantID
 	}
@@ -447,6 +450,9 @@ func isTasteManagedSharedKBItem(it SharedKnowledgeItem) bool {
 }
 
 func (s *sharedKBStore) updateItem(tenantID, id string, allowTaste bool, fn func(*SharedKnowledgeItem)) (SharedKnowledgeItem, bool, error) {
+	if isUnavailableTenantID(tenantID) {
+		return SharedKnowledgeItem{}, false, adeMutationError{http.StatusServiceUnavailable, "租户状态暂不可用"}
+	}
 	var result SharedKnowledgeItem
 	var changed bool
 	err := s.mutate(func(items *[]SharedKnowledgeItem) error {
@@ -623,6 +629,9 @@ func (s *sharedKBStore) upsertTasteManagedWithRollback(item SharedKnowledgeItem)
 // reserves taste/* entries exclusively for the taste coordinator, captures the exact
 // matched row under the same write lock, and returns a rollback closure.
 func (s *sharedKBStore) upsertInternalWithRollback(item SharedKnowledgeItem, allowTasteManaged bool) (SharedKnowledgeItem, func() error, error) {
+	if isUnavailableTenantID(item.TenantID) {
+		return SharedKnowledgeItem{}, nil, adeMutationError{http.StatusServiceUnavailable, "租户状态暂不可用"}
+	}
 	if !allowTasteManaged && isTasteManagedSharedKBItem(item) {
 		return SharedKnowledgeItem{}, nil, fmt.Errorf("taste_managed_kb: taste/* entries must be mutated through the taste coordinator")
 	}
@@ -772,11 +781,15 @@ func applySharedKBUpsert(items *[]SharedKnowledgeItem, item SharedKnowledgeItem)
 	return item, SharedKnowledgeItem{}, false, true
 }
 
-func (s *sharedKBStore) resolveConflict(tenantID, id string) (SharedKnowledgeItem, bool) {
-	item, ok, _ := s.updateItem(tenantID, id, false, func(it *SharedKnowledgeItem) {
+func (s *sharedKBStore) resolveConflictChecked(tenantID, id string) (SharedKnowledgeItem, bool, error) {
+	return s.updateItem(tenantID, id, false, func(it *SharedKnowledgeItem) {
 		it.Conflict = false
 		it.ConflictNote = ""
 	})
+}
+
+func (s *sharedKBStore) resolveConflict(tenantID, id string) (SharedKnowledgeItem, bool) {
+	item, ok, _ := s.resolveConflictChecked(tenantID, id)
 	return item, ok
 }
 
@@ -851,8 +864,8 @@ func (s *sharedKBStore) requirementDocPrompt(tenantID, projectID string) string 
 	return strings.TrimSpace(b.String())
 }
 
-func (s *sharedKBStore) confirmByHuman(tenantID, id, actor string) (SharedKnowledgeItem, bool) {
-	item, ok, _ := s.updateItem(tenantID, id, false, func(it *SharedKnowledgeItem) {
+func (s *sharedKBStore) confirmByHumanChecked(tenantID, id, actor string) (SharedKnowledgeItem, bool, error) {
+	item, ok, err := s.updateItem(tenantID, id, false, func(it *SharedKnowledgeItem) {
 		it.VerifiedByHuman = true
 		it.VerifiedBy = strings.TrimSpace(actor)
 		it.ApprovalStatus = "approved"
@@ -867,10 +880,18 @@ func (s *sharedKBStore) confirmByHuman(tenantID, id, actor string) (SharedKnowle
 	if ok {
 		defaultRuleFixWakeHub.notify(effectiveSharedKBScope(item), item.SourceProjectID)
 	}
+	return item, ok, err
+}
+
+func (s *sharedKBStore) confirmByHuman(tenantID, id, actor string) (SharedKnowledgeItem, bool) {
+	item, ok, _ := s.confirmByHumanChecked(tenantID, id, actor)
 	return item, ok
 }
 
 func (s *sharedKBStore) deleteItem(tenantID, id string, allowTaste bool) (SharedKnowledgeItem, bool, error) {
+	if isUnavailableTenantID(tenantID) {
+		return SharedKnowledgeItem{}, false, adeMutationError{http.StatusServiceUnavailable, "租户状态暂不可用"}
+	}
 	var removed SharedKnowledgeItem
 	var found bool
 	err := s.mutate(func(items *[]SharedKnowledgeItem) error {
@@ -1174,18 +1195,26 @@ func (h *webuddyEnvHandlers) publishSharedKB(c *gin.Context) {
 		ExpiresAt:         strings.TrimSpace(req.ExpiresAt),
 	})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		writeADEMutationError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "item": item})
 }
 
 func (d *deps) syncProjectKBFilesToShared(projectID, actor string) int {
+	synced, _ := d.syncProjectKBFilesToSharedChecked(projectID, actor)
+	return synced
+}
+
+func (d *deps) syncProjectKBFilesToSharedChecked(projectID, actor string) (int, error) {
 	pid, projName, repoPath := d.resolveProjectAndRepoPath(projectID)
 	if pid == "" || repoPath == "" {
-		return 0
+		return 0, nil
 	}
 	tid := defaultTenantStore.projectTenant(pid)
+	if isUnavailableTenantID(tid) {
+		return 0, adeMutationError{http.StatusServiceUnavailable, "租户状态暂不可用"}
+	}
 	if strings.TrimSpace(actor) == "" {
 		actor = "自动同步"
 	}
@@ -1230,12 +1259,13 @@ func (d *deps) syncProjectKBFilesToShared(projectID, actor string) int {
 				Tags:              []string{projName, "项目知识库", folder},
 				Author:            actor,
 			})
-			if err == nil {
-				synced++
+			if err != nil {
+				return synced, err
 			}
+			synced++
 		}
 	}
-	return synced
+	return synced, nil
 }
 
 // POST /api/webuddy/kb/shared/sync-project
@@ -1259,11 +1289,19 @@ func (h *webuddyEnvHandlers) syncProjectKBToShared(c *gin.Context) {
 		return
 	}
 	tid := defaultTenantStore.projectTenant(pid)
+	if isUnavailableTenantID(tid) {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "租户状态暂不可用"})
+		return
+	}
 	actor := "自动同步"
 	if user, ok := h.requestUser(c.Request, true); ok && user != nil && strings.TrimSpace(user.LoginName) != "" {
 		actor = strings.TrimSpace(user.LoginName)
 	}
-	synced := h.deps.syncProjectKBFilesToShared(pid, actor)
+	synced, err := h.deps.syncProjectKBFilesToSharedChecked(pid, actor)
+	if err != nil {
+		writeADEMutationError(c, err)
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"ok":        true,
 		"projectId": pid,
@@ -1283,10 +1321,16 @@ func (h *webuddyEnvHandlers) deleteSharedKB(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "该知识条目由项目经验规则托管，请通过项目经验接口停用"})
 		return
 	}
-	if !defaultSharedKBStore.remove(tid, id) {
+	removed, ok, err := defaultSharedKBStore.deleteItem(tid, id, false)
+	if err != nil {
+		writeADEMutationError(c, err)
+		return
+	}
+	if !ok {
 		c.JSON(http.StatusNotFound, gin.H{"error": "共享知识条目不存在"})
 		return
 	}
+	defaultRuleFixWakeHub.notify(effectiveSharedKBScope(removed), removed.SourceProjectID)
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
@@ -1347,7 +1391,11 @@ func (h *webuddyEnvHandlers) resolveSharedKBConflict(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "该知识条目由项目经验规则托管，请通过项目经验接口维护"})
 		return
 	}
-	item, ok := defaultSharedKBStore.resolveConflict(tid, id)
+	item, ok, err := defaultSharedKBStore.resolveConflictChecked(tid, id)
+	if err != nil {
+		writeADEMutationError(c, err)
+		return
+	}
 	if !ok {
 		c.JSON(http.StatusNotFound, gin.H{"error": "知识条目不存在"})
 		return
@@ -1370,7 +1418,11 @@ func (h *webuddyEnvHandlers) confirmSharedKB(c *gin.Context) {
 	if user, ok := h.requestUser(c.Request, true); ok && user != nil && strings.TrimSpace(user.LoginName) != "" {
 		actor = strings.TrimSpace(user.LoginName)
 	}
-	item, ok := defaultSharedKBStore.confirmByHuman(tid, id, actor)
+	item, ok, err := defaultSharedKBStore.confirmByHumanChecked(tid, id, actor)
+	if err != nil {
+		writeADEMutationError(c, err)
+		return
+	}
 	if !ok {
 		c.JSON(http.StatusNotFound, gin.H{"error": "知识条目不存在"})
 		return
@@ -1397,7 +1449,11 @@ func (h *webuddyEnvHandlers) revokeSharedKB(c *gin.Context) {
 		Reason string `json:"reason"`
 	}
 	_ = c.ShouldBindJSON(&req)
-	item, ok := defaultSharedKBStore.revokeByHuman(tid, id, actor, req.Reason)
+	item, ok, err := defaultSharedKBStore.revokeItem(tid, id, actor, req.Reason, false)
+	if err != nil {
+		writeADEMutationError(c, err)
+		return
+	}
 	if !ok {
 		c.JSON(http.StatusNotFound, gin.H{"error": "知识条目不存在"})
 		return
