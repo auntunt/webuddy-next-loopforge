@@ -48,7 +48,7 @@ func workItemViewStage(wi WorkItem) string {
 		return DeliveryStageSignedOff
 	}
 	switch wi.DeliveryStage {
-	case DeliveryStageNotStarted, DeliveryStageRunning, DeliveryStageVerifying,
+	case DeliveryStageRunning, DeliveryStageVerifying,
 		DeliveryStageAwaitingReview, DeliveryStageAwaitingSignoff, DeliveryStageReturned:
 		return wi.DeliveryStage
 	}
@@ -72,7 +72,26 @@ const (
 	handoffOther handoffClass = iota
 	handoffDispatch
 	handoffReceipt
+	handoffTerminalFailed
+	handoffTerminalStopped
+	handoffWaiting
 )
+
+type localExecState uint8
+
+const (
+	localExecNone localExecState = iota
+	localExecRunning
+	localExecWaiting
+	localExecFailed
+	localExecEnded
+)
+
+type handoffInfo struct {
+	class  handoffClass
+	execID string
+	round  int
+}
 
 func isNonDispatchHandoffEventKind(v string) bool {
 	switch v {
@@ -89,11 +108,31 @@ func isNonDispatchHandoffStatus(v string) bool {
 	switch v {
 	case "cancelled", "canceled", "failed", "error", "done", "completed",
 		"deferred", "rejected", "applied", "ignored", "review",
-		"waiting_human", "blocked", "stopped", "exited":
+		"waiting_human", "blocked", "stopped", "exited", "env_blocked":
 		return true
 	default:
 		return false
 	}
+}
+
+func classifyTerminalHandoffEvent(kind, status string) (handoffClass, bool) {
+	switch status {
+	case "cancelled", "canceled", "failed", "error", "env_blocked":
+		return handoffTerminalFailed, true
+	case "waiting_human", "blocked":
+		return handoffWaiting, true
+	case "stopped", "exited", "done", "completed":
+		return handoffTerminalStopped, true
+	}
+	switch kind {
+	case "cancel", "cancelled", "canceled", "failed", "error", "env_blocked":
+		return handoffTerminalFailed, true
+	case "blocked":
+		return handoffWaiting, true
+	case "done", "completed":
+		return handoffTerminalStopped, true
+	}
+	return handoffOther, false
 }
 
 func isDispatchHandoffToken(v string) bool {
@@ -115,75 +154,107 @@ func metaString(meta map[string]any, key string) string {
 	return strings.TrimSpace(v)
 }
 
-func metaPositiveFloat(meta map[string]any, key string) bool {
+func metaPositiveInt(meta map[string]any, key string) int {
 	v, ok := meta[key].(float64)
-	return ok && v > 0
+	if !ok || v <= 0 {
+		return 0
+	}
+	return int(v)
 }
 
-func classifyHandoffEntry(entry WorkItemEntry) handoffClass {
+func classifyHandoffEntry(entry WorkItemEntry) handoffInfo {
 	raw := strings.TrimSpace(entry.MetaJSON)
 	if raw == "" {
-		return handoffOther
+		return handoffInfo{class: handoffOther}
 	}
 	var meta map[string]any
 	if err := json.Unmarshal([]byte(raw), &meta); err != nil || meta == nil {
-		return handoffOther
+		return handoffInfo{class: handoffOther}
 	}
+	execID := metaString(meta, "runId")
+	if execID == "" {
+		execID = metaString(meta, "instanceId")
+	}
+	round := metaPositiveInt(meta, "round")
+	base := handoffInfo{class: handoffOther, execID: execID, round: round}
+
 	if metaString(meta, "commandId") != "" {
-		return handoffOther
+		return base
 	}
 	kind := strings.ToLower(metaString(meta, "kind"))
 	status := strings.ToLower(metaString(meta, "status"))
 	source := strings.ToLower(metaString(meta, "source"))
 	if kind == "outcome" || source == "fix_receipt" || status == "review" {
-		return handoffReceipt
+		base.class = handoffReceipt
+		return base
 	}
 
 	var eventFields []string
+	hasNonDispatchKind := false
 	for _, key := range []string{"kind", "type", "event", "action"} {
 		if val := strings.ToLower(metaString(meta, key)); val != "" {
 			if isNonDispatchHandoffEventKind(val) {
-				return handoffOther
+				hasNonDispatchKind = true
 			}
 			eventFields = append(eventFields, val)
 		}
 	}
-	if status != "" && isNonDispatchHandoffStatus(status) {
-		return handoffOther
+	if termClass, ok := classifyTerminalHandoffEvent(kind, status); ok {
+		base.class = termClass
+		return base
+	}
+	if hasNonDispatchKind || (status != "" && isNonDispatchHandoffStatus(status)) {
+		return base
 	}
 	for _, val := range eventFields {
 		if isDispatchHandoffToken(val) {
-			return handoffDispatch
+			base.class = handoffDispatch
+			return base
 		}
 	}
 	if b, ok := meta["dispatch"].(bool); ok && b {
-		return handoffDispatch
+		base.class = handoffDispatch
+		return base
 	}
 	if b, ok := meta["dispatched"].(bool); ok && b {
-		return handoffDispatch
+		base.class = handoffDispatch
+		return base
 	}
 	if sub, ok := meta["dispatch"].(map[string]any); ok && sub != nil {
-		return handoffDispatch
+		base.class = handoffDispatch
+		return base
 	}
 
 	// Transitional support for structured dispatch payloads emitted before explicit kind="dispatch".
 	if metaString(meta, "eventId") != "" || len(eventFields) > 0 {
-		return handoffOther
+		return base
 	}
 	if metaString(meta, "instanceId") != "" && metaString(meta, "leaseId") != "" && status == "running" {
-		return handoffDispatch
+		base.class = handoffDispatch
+		return base
 	}
-	if metaPositiveFloat(meta, "round") && metaString(meta, "tool") != "" {
+	if round > 0 && metaString(meta, "tool") != "" {
 		for _, key := range []string{"runId", "targetDeviceId", "requestId", "appliedRules", "appliedRulesHash"} {
 			if _, ok := meta[key]; ok {
-				return handoffDispatch
+				base.class = handoffDispatch
+				return base
 			}
 		}
 	}
-	return handoffOther
+	return base
 }
 
-func workItemDiscussion(entries []WorkItemEntry) (discussing, unanswered bool, lastDispatch time.Time) {
+func handoffMatchesActiveLocalExec(info handoffInfo, lastRound int, lastExecID string) bool {
+	if info.round > 0 && lastRound > 0 && info.round < lastRound {
+		return false
+	}
+	if info.execID != "" && lastExecID != "" && info.execID != lastExecID {
+		return false
+	}
+	return true
+}
+
+func workItemDiscussion(entries []WorkItemEntry) (discussing, unanswered bool, lastDispatch time.Time, localExec localExecState) {
 	// Sort references so computing the view never reorders the response timeline.
 	ordered := make([]*WorkItemEntry, len(entries))
 	for i := range entries {
@@ -196,6 +267,8 @@ func workItemDiscussion(entries []WorkItemEntry) (discussing, unanswered bool, l
 		return strings.Compare(a.ID, b.ID)
 	})
 	open := make(map[string]struct{})
+	lastDispatchRound := 0
+	lastDispatchExecID := ""
 	for _, entry := range ordered {
 		switch entry.Kind {
 		case WorkItemEntryKindQuestion:
@@ -211,24 +284,43 @@ func workItemDiscussion(entries []WorkItemEntry) (discussing, unanswered bool, l
 			clear(open)
 		case WorkItemEntryKindHandoff:
 			discussing = true
-			switch classifyHandoffEntry(*entry) {
+			info := classifyHandoffEntry(*entry)
+			switch info.class {
 			case handoffDispatch:
 				if !entry.CreatedAt.IsZero() {
 					lastDispatch = entry.CreatedAt
 				}
+				localExec = localExecRunning
+				lastDispatchRound = info.round
+				lastDispatchExecID = info.execID
 				clear(open)
 			case handoffReceipt:
+				if handoffMatchesActiveLocalExec(info, lastDispatchRound, lastDispatchExecID) {
+					localExec = localExecEnded
+				}
 				if strings.EqualFold(strings.TrimSpace(entry.Stance), "question") {
 					open[entry.ID] = struct{}{}
 				} else {
 					clear(open)
+				}
+			case handoffTerminalFailed:
+				if handoffMatchesActiveLocalExec(info, lastDispatchRound, lastDispatchExecID) {
+					localExec = localExecFailed
+				}
+			case handoffTerminalStopped:
+				if handoffMatchesActiveLocalExec(info, lastDispatchRound, lastDispatchExecID) {
+					localExec = localExecEnded
+				}
+			case handoffWaiting:
+				if handoffMatchesActiveLocalExec(info, lastDispatchRound, lastDispatchExecID) {
+					localExec = localExecWaiting
 				}
 			}
 		case WorkItemEntryKindCandidate, WorkItemEntryKindReview, WorkItemEntryKindSignoff:
 			clear(open)
 		}
 	}
-	return discussing, len(open) > 0, lastDispatch
+	return discussing, len(open) > 0, lastDispatch, localExec
 }
 
 func workItemActor(names ...string) string {
@@ -244,7 +336,7 @@ func workItemActor(names ...string) string {
 func ComputeWorkItemViewState(in WorkItemViewStateInput) WorkItemViewState {
 	wi := in.WorkItem
 	state := WorkItemViewState{Stage: workItemViewStage(wi)}
-	discussing, unanswered, lastHandoff := workItemDiscussion(in.Entries)
+	discussing, unanswered, lastDispatch, localExec := workItemDiscussion(in.Entries)
 	var active, waiting, failedOrCancelled bool
 	var last time.Time
 	for i := range in.Runs {
@@ -266,7 +358,7 @@ func ComputeWorkItemViewState(in WorkItemViewStateInput) WorkItemViewState {
 		}
 	}
 	if last.IsZero() {
-		last = lastHandoff
+		last = lastDispatch
 	}
 	if !last.IsZero() {
 		utc := last.UTC()
@@ -281,8 +373,18 @@ func ComputeWorkItemViewState(in WorkItemViewStateInput) WorkItemViewState {
 	if active && state.Stage == DeliveryStageNotStarted {
 		state.Stage = DeliveryStageRunning
 	}
-	state.IsRunning = active || (len(in.Runs) == 0 && (state.Stage == DeliveryStageRunning || state.Stage == DeliveryStageVerifying))
-	staleActiveStage := len(in.Runs) > 0 && !active && (state.Stage == DeliveryStageRunning || state.Stage == DeliveryStageVerifying)
+	localInactive := len(in.Runs) == 0 && (localExec == localExecFailed || localExec == localExecEnded || localExec == localExecWaiting)
+	if len(in.Runs) == 0 {
+		switch localExec {
+		case localExecFailed:
+			failedOrCancelled = true
+		case localExecWaiting:
+			waiting = true
+		}
+	}
+	stageActive := state.Stage == DeliveryStageRunning || state.Stage == DeliveryStageVerifying
+	state.IsRunning = active || (len(in.Runs) == 0 && stageActive && !localInactive)
+	staleActiveStage := stageActive && ((len(in.Runs) > 0 && !active) || localInactive)
 	switch {
 	case waiting || unanswered:
 		state.DisplayLabel, state.Tone = WorkItemLabelNeedsAnswer, WorkItemViewToneUrgent

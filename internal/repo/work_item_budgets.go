@@ -13,6 +13,7 @@ type workItemTicketBudgetRow struct {
 	TicketID      string `gorm:"primaryKey;size:128"`
 	TokenLimit    int64
 	CircuitBroken bool
+	PausePending  bool
 	PauseReason   string `gorm:"type:text"`
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
@@ -24,6 +25,7 @@ type WorkItemTicketBudget struct {
 	TicketID      string
 	TokenLimit    int64
 	CircuitBroken bool
+	PausePending  bool
 	PauseReason   string
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
@@ -92,7 +94,7 @@ func (r *WorkItemBudgetsRepo) Update(ticketID string, defaultLimit int64, fn fun
 		if row.TokenLimit <= 0 {
 			row.TokenLimit = defaultLimit
 		}
-		row.CircuitBroken, row.PauseReason = budget.CircuitBroken, budget.PauseReason
+		row.CircuitBroken, row.PausePending, row.PauseReason = budget.CircuitBroken, budget.PausePending, budget.PauseReason
 		if err := tx.Save(&row).Error; err != nil {
 			return err
 		}

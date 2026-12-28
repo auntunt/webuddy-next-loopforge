@@ -105,7 +105,29 @@ func TestTicketBudgetProjectionPersistence(t *testing.T) {
 	if again := buildTicketBudgetProjection(d, scope); !again.CircuitBroken || again.PauseReason != got.PauseReason {
 		t.Fatalf("trip not persisted: %+v", again)
 	}
-	// Resuming a run after the breaker tripped must NOT be undone by subsequent read-only budget refreshes.
+	// Simulate a crash/transient pause failure where the trip persisted with PausePending=true.
+	if _, err := store.WorkItemBudgets.Update(scope.TicketID, defaultTicketTokenLimit, func(b *repo.WorkItemTicketBudget) {
+		b.PausePending = true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	unpausedRun := domain.Run{ID: "budget-unpaused-after-crash", Status: "running", PauseRequested: false, CreatedAt: time.Now().UTC(), Usage: domain.TokenUsage{TotalTokens: 10}}
+	if err := store.PutRun(unpausedRun); err != nil {
+		t.Fatal(err)
+	}
+	retryGot := buildTicketBudgetProjection(d, resolvedTicketScope{TicketID: "ticket", Runs: []domain.Run{unpausedRun}})
+	if !retryGot.CircuitBroken || !retryGot.Paused {
+		t.Fatalf("expected pending pause to be retried and succeed: %+v", retryGot)
+	}
+	if afterCrash, ok := store.RunState(unpausedRun.ID); !ok || (!afterCrash.PauseRequested && afterCrash.Status != "paused") {
+		t.Fatalf("expected unpaused run to be paused on retry, got status=%q pauseRequested=%v", afterCrash.Status, afterCrash.PauseRequested)
+	}
+	storedBudget, err := store.WorkItemBudgets.Get(scope.TicketID, defaultTicketTokenLimit)
+	if err != nil || storedBudget.PausePending {
+		t.Fatalf("expected PausePending cleared after successful retry, got err=%v budget=%+v", err, storedBudget)
+	}
+
+	// Once PausePending is cleared, resuming a run must NOT be undone by subsequent read-only budget refreshes.
 	resumedRun := domain.Run{ID: "budget-resumed-run", Status: "running", PauseRequested: false, CreatedAt: time.Now().UTC(), Usage: domain.TokenUsage{TotalTokens: 10}}
 	if err := store.PutRun(resumedRun); err != nil {
 		t.Fatal(err)
@@ -116,6 +138,40 @@ func TestTicketBudgetProjectionPersistence(t *testing.T) {
 	}
 	if after, ok := store.RunState(resumedRun.ID); !ok || after.PauseRequested || after.Status != "running" {
 		t.Fatalf("reading budget must not pause already-resumed run, got status=%q pauseRequested=%v", after.Status, after.PauseRequested)
+	}
+}
+
+func TestWorkItemViewStateStatusOnlyPatch(t *testing.T) {
+	h := newADEThreeUserHarness(t, [3]string{"Builder", "Reviewer", "Signer"}, "Status Patch Project", "Other Project")
+	wi, err := h.store.CreateWorkItem(domain.WorkItem{
+		Title: "Status only patch", ProjectID: h.proj.ID, ReviewerName: "Reviewer",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.call(h.cookieA, http.MethodPatch, "/api/v1/work-items/"+wi.ID, map[string]any{
+		"status": string(domain.WorkItemStatusAwaitingReview),
+	}, http.StatusOK)
+
+	const base = "/api/v1/work-items"
+	for _, path := range []string{base + "?projectId=" + wi.ProjectID, base + "/" + wi.ID} {
+		_, raw := h.call(h.cookieA, http.MethodGet, path, nil, http.StatusOK)
+		var body struct {
+			WorkItem domain.WorkItem   `json:"workItem"`
+			Items    []domain.WorkItem `json:"items"`
+		}
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Fatal(err)
+		}
+		item := body.WorkItem
+		for _, candidate := range body.Items {
+			if candidate.ID == wi.ID {
+				item = candidate
+			}
+		}
+		if item.ViewState == nil || item.ViewState.Stage != domain.DeliveryStageAwaitingReview || item.ViewState.DisplayLabel != domain.WorkItemLabelAwaitingReview {
+			t.Fatalf("%s: status-only patch masked by default delivery stage: %+v", path, item.ViewState)
+		}
 	}
 }
 

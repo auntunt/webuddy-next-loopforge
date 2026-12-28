@@ -611,21 +611,189 @@ func (r *WorkItemsRepo) ListWorkItemEntries(workItemID string) ([]domain.WorkIte
 	return out, nil
 }
 
-// ListWorkItemViewEntries batch-loads only the structured columns needed to derive WorkItemViewState.
+const workItemViewQueryBatchSize = 200
+
+var workItemViewEntryKinds = []string{
+	domain.WorkItemEntryKindQuestion,
+	domain.WorkItemEntryKindComment,
+	domain.WorkItemEntryKindDecision,
+	domain.WorkItemEntryKindHandoff,
+	domain.WorkItemEntryKindCandidate,
+	domain.WorkItemEntryKindReview,
+	domain.WorkItemEntryKindSignoff,
+}
+
+func dedupNonEmptyIDs(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	uniq := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniq = append(uniq, id)
+	}
+	return uniq
+}
+
+func (d *deps) sqlHandoffMetaString(field string) string {
+	if d.isMySQL() {
+		return "CASE WHEN kind = 'handoff' AND JSON_VALID(meta_json) AND JSON_TYPE(meta_json) = 'OBJECT' AND JSON_TYPE(JSON_EXTRACT(meta_json, '$." + field + "')) = 'STRING' THEN JSON_UNQUOTE(JSON_EXTRACT(meta_json, '$." + field + "')) ELSE '' END"
+	}
+	return "CASE WHEN kind = 'handoff' AND json_valid(meta_json) AND json_type(meta_json) = 'object' AND json_type(meta_json, '$." + field + "') = 'text' THEN json_extract(meta_json, '$." + field + "') ELSE '' END"
+}
+
+func (d *deps) sqlHandoffMetaNumber(field string) string {
+	if d.isMySQL() {
+		return "CASE WHEN kind = 'handoff' AND JSON_VALID(meta_json) AND JSON_TYPE(meta_json) = 'OBJECT' AND JSON_TYPE(JSON_EXTRACT(meta_json, '$." + field + "')) IN ('INTEGER', 'DOUBLE', 'DECIMAL') THEN CAST(JSON_EXTRACT(meta_json, '$." + field + "') AS DOUBLE) ELSE 0 END"
+	}
+	return "CASE WHEN kind = 'handoff' AND json_valid(meta_json) AND json_type(meta_json) = 'object' AND json_type(meta_json, '$." + field + "') IN ('integer', 'real') THEN CAST(json_extract(meta_json, '$." + field + "') AS REAL) ELSE 0 END"
+}
+
+func (d *deps) sqlHandoffDispatchFlag() string {
+	if d.isMySQL() {
+		return "CASE WHEN kind = 'handoff' AND JSON_VALID(meta_json) AND JSON_TYPE(meta_json) = 'OBJECT' AND (JSON_EXTRACT(meta_json, '$.dispatch') = CAST('true' AS JSON) OR JSON_TYPE(JSON_EXTRACT(meta_json, '$.dispatch')) = 'OBJECT' OR JSON_EXTRACT(meta_json, '$.dispatched') = CAST('true' AS JSON)) THEN 1 ELSE 0 END"
+	}
+	return "CASE WHEN kind = 'handoff' AND json_valid(meta_json) AND json_type(meta_json) = 'object' AND (json_type(meta_json, '$.dispatch') IN ('true', 'object') OR json_type(meta_json, '$.dispatched') = 'true') THEN 1 ELSE 0 END"
+}
+
+func (d *deps) sqlHandoffPlatformDispatchKey() string {
+	if d.isMySQL() {
+		return "CASE WHEN kind = 'handoff' AND JSON_VALID(meta_json) AND JSON_TYPE(meta_json) = 'OBJECT' AND JSON_CONTAINS_PATH(meta_json, 'one', '$.runId', '$.targetDeviceId', '$.requestId', '$.appliedRules', '$.appliedRulesHash') = 1 THEN 1 ELSE 0 END"
+	}
+	return "CASE WHEN kind = 'handoff' AND json_valid(meta_json) AND json_type(meta_json) = 'object' AND (json_type(meta_json, '$.runId') IS NOT NULL OR json_type(meta_json, '$.targetDeviceId') IS NOT NULL OR json_type(meta_json, '$.requestId') IS NOT NULL OR json_type(meta_json, '$.appliedRules') IS NOT NULL OR json_type(meta_json, '$.appliedRulesHash') IS NOT NULL) THEN 1 ELSE 0 END"
+}
+
+type workItemViewEntryRow struct {
+	ID                     string     `gorm:"column:id"`
+	WorkItemID             string     `gorm:"column:work_item_id"`
+	ParentEntryID          string     `gorm:"column:parent_entry_id"`
+	Kind                   string     `gorm:"column:kind"`
+	Stance                 string     `gorm:"column:stance"`
+	Created                *time.Time `gorm:"column:created_at"`
+	MetaKind               string     `gorm:"column:meta_kind"`
+	MetaType               string     `gorm:"column:meta_type"`
+	MetaEvent              string     `gorm:"column:meta_event"`
+	MetaAction             string     `gorm:"column:meta_action"`
+	MetaStatus             string     `gorm:"column:meta_status"`
+	MetaSource             string     `gorm:"column:meta_source"`
+	MetaCommandID          string     `gorm:"column:meta_command_id"`
+	MetaEventID            string     `gorm:"column:meta_event_id"`
+	MetaInstanceID         string     `gorm:"column:meta_instance_id"`
+	MetaLeaseID            string     `gorm:"column:meta_lease_id"`
+	MetaRunID              string     `gorm:"column:meta_run_id"`
+	MetaTool               string     `gorm:"column:meta_tool"`
+	MetaRound              float64    `gorm:"column:meta_round"`
+	MetaHasDispatchFlag    int        `gorm:"column:meta_has_dispatch_flag"`
+	MetaHasPlatformDispKey int        `gorm:"column:meta_has_platform_disp_key"`
+}
+
+func compactViewHandoffMetaJSON(row workItemViewEntryRow) string {
+	if row.Kind != domain.WorkItemEntryKindHandoff {
+		return ""
+	}
+	meta := make(map[string]any)
+	putStr := func(key, val string) {
+		if strings.TrimSpace(val) != "" {
+			meta[key] = val
+		}
+	}
+	putStr("kind", row.MetaKind)
+	putStr("type", row.MetaType)
+	putStr("event", row.MetaEvent)
+	putStr("action", row.MetaAction)
+	putStr("status", row.MetaStatus)
+	putStr("source", row.MetaSource)
+	putStr("commandId", row.MetaCommandID)
+	putStr("eventId", row.MetaEventID)
+	putStr("instanceId", row.MetaInstanceID)
+	putStr("leaseId", row.MetaLeaseID)
+	putStr("runId", row.MetaRunID)
+	putStr("tool", row.MetaTool)
+	if row.MetaRound > 0 {
+		meta["round"] = row.MetaRound
+	}
+	if row.MetaHasDispatchFlag != 0 {
+		meta["dispatch"] = true
+	}
+	if row.MetaHasPlatformDispKey != 0 {
+		if _, ok := meta["runId"]; !ok {
+			meta["targetDeviceId"] = ""
+		}
+	}
+	if len(meta) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(meta)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// ListWorkItemViewEntries batch-loads only the view-relevant entry kinds and compact
+// handoff classification metadata needed to derive WorkItemViewState without transferring
+// full evidence blobs from meta_json.
 func (r *WorkItemsRepo) ListWorkItemViewEntries(workItemIDs []string) (map[string][]domain.WorkItemEntry, error) {
-	out := make(map[string][]domain.WorkItemEntry, len(workItemIDs))
-	if len(workItemIDs) == 0 {
+	uniq := dedupNonEmptyIDs(workItemIDs)
+	out := make(map[string][]domain.WorkItemEntry, len(uniq))
+	if len(uniq) == 0 {
 		return out, nil
 	}
-	var rows []workItemEntryRow
-	if err := r.DB.Select("id", "work_item_id", "parent_entry_id", "kind", "stance", "meta_json", "created_at").
-		Where("work_item_id IN ?", workItemIDs).
-		Order("created_at ASC, id ASC").
-		Find(&rows).Error; err != nil {
-		return nil, err
-	}
-	for _, row := range rows {
-		out[row.WorkItemID] = append(out[row.WorkItemID], workItemEntryFromRow(row))
+	selectExpr := strings.Join([]string{
+		"id",
+		"work_item_id",
+		"parent_entry_id",
+		"kind",
+		"stance",
+		"created_at",
+		r.sqlHandoffMetaString("kind") + " AS meta_kind",
+		r.sqlHandoffMetaString("type") + " AS meta_type",
+		r.sqlHandoffMetaString("event") + " AS meta_event",
+		r.sqlHandoffMetaString("action") + " AS meta_action",
+		r.sqlHandoffMetaString("status") + " AS meta_status",
+		r.sqlHandoffMetaString("source") + " AS meta_source",
+		r.sqlHandoffMetaString("commandId") + " AS meta_command_id",
+		r.sqlHandoffMetaString("eventId") + " AS meta_event_id",
+		r.sqlHandoffMetaString("instanceId") + " AS meta_instance_id",
+		r.sqlHandoffMetaString("leaseId") + " AS meta_lease_id",
+		r.sqlHandoffMetaString("runId") + " AS meta_run_id",
+		r.sqlHandoffMetaString("tool") + " AS meta_tool",
+		r.sqlHandoffMetaNumber("round") + " AS meta_round",
+		r.sqlHandoffDispatchFlag() + " AS meta_has_dispatch_flag",
+		r.sqlHandoffPlatformDispatchKey() + " AS meta_has_platform_disp_key",
+	}, ", ")
+	for start := 0; start < len(uniq); start += workItemViewQueryBatchSize {
+		end := min(start+workItemViewQueryBatchSize, len(uniq))
+		var rows []workItemViewEntryRow
+		if err := r.DB.Model(&workItemEntryRow{}).
+			Select(selectExpr).
+			Where("work_item_id IN ? AND kind IN ?", uniq[start:end], workItemViewEntryKinds).
+			Order("created_at ASC, id ASC").
+			Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			ent := domain.WorkItemEntry{
+				ID:            row.ID,
+				WorkItemID:    row.WorkItemID,
+				ParentEntryID: row.ParentEntryID,
+				Kind:          row.Kind,
+				Stance:        row.Stance,
+				MetaJSON:      compactViewHandoffMetaJSON(row),
+			}
+			if row.Created != nil {
+				ent.CreatedAt = row.Created.UTC()
+			}
+			out[row.WorkItemID] = append(out[row.WorkItemID], ent)
+		}
 	}
 	return out, nil
 }
@@ -841,19 +1009,23 @@ func (r *WorkItemsRepo) ListCandidates(workItemID string) ([]domain.Candidate, e
 
 // CandidateWorkItemIDs returns the subset of workItemIDs that have at least one candidate.
 func (r *WorkItemsRepo) CandidateWorkItemIDs(workItemIDs []string) (map[string]bool, error) {
-	out := make(map[string]bool)
-	if len(workItemIDs) == 0 {
+	uniq := dedupNonEmptyIDs(workItemIDs)
+	out := make(map[string]bool, len(uniq))
+	if len(uniq) == 0 {
 		return out, nil
 	}
-	var ids []string
-	if err := r.DB.Model(&workItemCandidateRow{}).
-		Distinct("work_item_id").
-		Where("work_item_id IN ?", workItemIDs).
-		Pluck("work_item_id", &ids).Error; err != nil {
-		return nil, err
-	}
-	for _, id := range ids {
-		out[id] = true
+	for start := 0; start < len(uniq); start += workItemViewQueryBatchSize {
+		end := min(start+workItemViewQueryBatchSize, len(uniq))
+		var ids []string
+		if err := r.DB.Model(&workItemCandidateRow{}).
+			Distinct("work_item_id").
+			Where("work_item_id IN ?", uniq[start:end]).
+			Pluck("work_item_id", &ids).Error; err != nil {
+			return nil, err
+		}
+		for _, id := range ids {
+			out[id] = true
+		}
 	}
 	return out, nil
 }

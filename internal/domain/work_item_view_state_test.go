@@ -22,7 +22,11 @@ func TestWorkItemViewStages(t *testing.T) {
 		{DeliveryStageDeployed, "已完成", "done", "", false},
 	} {
 		t.Run(tc.stage, func(t *testing.T) {
-			got := ComputeWorkItemViewState(WorkItemViewStateInput{WorkItem: WorkItem{DeliveryStage: tc.stage, Status: WorkItemStatusActive}})
+			status := WorkItemStatusActive
+			if tc.stage == DeliveryStageNotStarted {
+				status = WorkItemStatusOpen
+			}
+			got := ComputeWorkItemViewState(WorkItemViewStateInput{WorkItem: WorkItem{DeliveryStage: tc.stage, Status: status}})
 			want := WorkItemViewState{Stage: tc.stage, DisplayLabel: tc.label, Tone: tc.tone, NextActor: tc.actor, IsRunning: tc.running}
 			if got != want {
 				t.Fatalf("got %+v, want %+v", got, want)
@@ -45,7 +49,7 @@ func TestWorkItemViewStatusFallback(t *testing.T) {
 		{WorkItemStatusOpen, DeliveryStageNotStarted},
 		{"other", DeliveryStageNotStarted},
 	} {
-		for _, stage := range []string{"", "invalid"} {
+		for _, stage := range []string{"", "invalid", DeliveryStageNotStarted} {
 			got := ComputeWorkItemViewState(WorkItemViewStateInput{WorkItem: WorkItem{Status: tc.status, DeliveryStage: stage}})
 			if got.Stage != tc.stage {
 				t.Errorf("status %s stage %q: got %s, want %s", tc.status, stage, got.Stage, tc.stage)
@@ -281,6 +285,90 @@ func TestWorkItemViewInactiveRunDoesNotReportRunning(t *testing.T) {
 			})
 			if got.IsRunning || got.DisplayLabel != tc.wantLabel || got.Tone != tc.wantTone {
 				t.Fatalf("got %+v, want isRunning=false label=%s tone=%s", got, tc.wantLabel, tc.wantTone)
+			}
+		})
+	}
+}
+
+func TestWorkItemViewLocalExecutionTerminalStatus(t *testing.T) {
+	base := time.Date(2026, 12, 28, 1, 0, 0, 0, time.UTC)
+	dispatchR1 := WorkItemEntry{
+		ID: "d1", Kind: WorkItemEntryKindHandoff, CreatedAt: base,
+		MetaJSON: `{"kind":"dispatch","instanceId":"loop-1","leaseId":"lease-1","round":1,"status":"running"}`,
+	}
+	dispatchR2 := WorkItemEntry{
+		ID: "d2", Kind: WorkItemEntryKindHandoff, CreatedAt: base.Add(2 * time.Minute),
+		MetaJSON: `{"kind":"dispatch","instanceId":"loop-2","leaseId":"lease-2","round":2,"status":"running"}`,
+	}
+	for _, tc := range []struct {
+		name        string
+		entries     []WorkItemEntry
+		wantRunning bool
+		wantLabel   string
+		wantTone    string
+		wantDispAt  time.Time
+	}{
+		{
+			name: "cancelled local execution stops reporting running",
+			entries: []WorkItemEntry{
+				dispatchR1,
+				{ID: "c1", Kind: WorkItemEntryKindHandoff, CreatedAt: base.Add(time.Minute), MetaJSON: `{"kind":"status","status":"cancelled","runId":"loop-1","round":1}`},
+			},
+			wantRunning: false, wantLabel: WorkItemLabelReturned, wantTone: WorkItemViewToneUrgent, wantDispAt: base,
+		},
+		{
+			name: "failed local execution reports returned",
+			entries: []WorkItemEntry{
+				dispatchR1,
+				{ID: "f1", Kind: WorkItemEntryKindHandoff, CreatedAt: base.Add(time.Minute), MetaJSON: `{"kind":"status","status":"failed","runId":"loop-1","round":1}`},
+			},
+			wantRunning: false, wantLabel: WorkItemLabelReturned, wantTone: WorkItemViewToneUrgent, wantDispAt: base,
+		},
+		{
+			name: "waiting_human local status reports needs answer",
+			entries: []WorkItemEntry{
+				dispatchR1,
+				{ID: "w1", Kind: WorkItemEntryKindHandoff, CreatedAt: base.Add(time.Minute), MetaJSON: `{"kind":"status","status":"waiting_human","runId":"loop-1","round":1}`},
+			},
+			wantRunning: false, wantLabel: WorkItemLabelNeedsAnswer, wantTone: WorkItemViewToneUrgent, wantDispAt: base,
+		},
+		{
+			name: "review receipt ends local running without overwriting dispatch timestamp",
+			entries: []WorkItemEntry{
+				dispatchR1,
+				{ID: "r1", Kind: WorkItemEntryKindHandoff, CreatedAt: base.Add(time.Minute), MetaJSON: `{"status":"review","source":"loop","runId":"loop-1","round":1}`},
+			},
+			wantRunning: false, wantLabel: WorkItemLabelDiscussing, wantTone: WorkItemViewToneActive, wantDispAt: base,
+		},
+		{
+			name: "stale cancel from round 1 does not stop round 2 dispatch",
+			entries: []WorkItemEntry{
+				dispatchR1,
+				dispatchR2,
+				{ID: "c1-late", Kind: WorkItemEntryKindHandoff, CreatedAt: base.Add(3 * time.Minute), MetaJSON: `{"kind":"status","status":"cancelled","runId":"loop-1","round":1}`},
+			},
+			wantRunning: true, wantLabel: WorkItemLabelRunning, wantTone: WorkItemViewToneActive, wantDispAt: base.Add(2 * time.Minute),
+		},
+		{
+			name: "redispatch after cancel resumes running",
+			entries: []WorkItemEntry{
+				dispatchR1,
+				{ID: "c1", Kind: WorkItemEntryKindHandoff, CreatedAt: base.Add(time.Minute), MetaJSON: `{"kind":"status","status":"cancelled","runId":"loop-1","round":1}`},
+				dispatchR2,
+			},
+			wantRunning: true, wantLabel: WorkItemLabelRunning, wantTone: WorkItemViewToneActive, wantDispAt: base.Add(2 * time.Minute),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ComputeWorkItemViewState(WorkItemViewStateInput{
+				WorkItem: WorkItem{DeliveryStage: DeliveryStageRunning, Status: WorkItemStatusActive, AssigneeName: "builder", SignerName: "signer"},
+				Entries:  tc.entries,
+			})
+			if got.IsRunning != tc.wantRunning || got.DisplayLabel != tc.wantLabel || got.Tone != tc.wantTone {
+				t.Fatalf("got %+v, want running=%v label=%s tone=%s", got, tc.wantRunning, tc.wantLabel, tc.wantTone)
+			}
+			if got.LastDispatchedAt == nil || !got.LastDispatchedAt.Equal(tc.wantDispAt) {
+				t.Fatalf("LastDispatchedAt = %v, want %v", got.LastDispatchedAt, tc.wantDispAt)
 			}
 		})
 	}

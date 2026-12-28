@@ -345,12 +345,15 @@ func (r *RunsRepo) RunViewHeaders(ids []string) (map[string]domain.Run, error) {
 	if len(uniq) == 0 {
 		return out, nil
 	}
-	var rows []runRow
-	if err := r.DB.Select("id", "status", "started_at", "created_at").Where("id IN ?", uniq).Find(&rows).Error; err != nil {
-		return nil, err
-	}
-	for _, row := range rows {
-		out[row.ID] = runFromRow(row)
+	for start := 0; start < len(uniq); start += workItemViewQueryBatchSize {
+		end := min(start+workItemViewQueryBatchSize, len(uniq))
+		var rows []runRow
+		if err := r.DB.Select("id", "status", "started_at", "created_at").Where("id IN ?", uniq[start:end]).Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			out[row.ID] = runFromRow(row)
+		}
 	}
 	return out, nil
 }

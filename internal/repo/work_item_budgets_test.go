@@ -1,6 +1,8 @@
 package repo
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -185,5 +187,91 @@ func TestRunStartedAtOnAdmitAndPromote(t *testing.T) {
 	}
 	if hdrs[queued.ID].StartedAt.IsZero() {
 		t.Fatalf("expected StartedAt populated when promoted from queued to running")
+	}
+}
+
+func TestWorkItemViewEntriesProjectionBoundedAndBatched(t *testing.T) {
+	store, err := OpenTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	wi, err := store.CreateWorkItem(domain.WorkItem{
+		ProjectID: "proj-bound",
+		Title:     "Bounded metadata test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hugeBlob := strings.Repeat("x", 128*1024)
+	dispatchMeta := fmt.Sprintf(`{"kind":"dispatch","instanceId":"loop-1","leaseId":"lease-1","round":1,"status":"running","hugeDetail":%q}`, hugeBlob)
+	receiptMeta := fmt.Sprintf(`{"status":"review","source":"loop","runId":"loop-1","round":1,"files":[{"path":"a.go","evidence":%q}]}`, hugeBlob)
+	cancelMeta := `{"kind":"status","status":"cancelled","runId":"loop-1","round":1}`
+
+	if _, _, err := store.AppendWorkItemEntry(domain.WorkItemEntry{WorkItemID: wi.ID, Kind: domain.WorkItemEntryKindAudit, MetaJSON: dispatchMeta, BodyMarkdown: "audit"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.AppendWorkItemEntry(domain.WorkItemEntry{WorkItemID: wi.ID, Kind: domain.WorkItemEntryKindComment, MetaJSON: dispatchMeta, BodyMarkdown: "comment"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.AppendWorkItemEntry(domain.WorkItemEntry{WorkItemID: wi.ID, Kind: domain.WorkItemEntryKindHandoff, MetaJSON: "{not-json", BodyMarkdown: "corrupt"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.AppendWorkItemEntry(domain.WorkItemEntry{WorkItemID: wi.ID, Kind: domain.WorkItemEntryKindHandoff, MetaJSON: dispatchMeta, BodyMarkdown: "dispatch"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.AppendWorkItemEntry(domain.WorkItemEntry{WorkItemID: wi.ID, Kind: domain.WorkItemEntryKindHandoff, MetaJSON: receiptMeta, BodyMarkdown: "receipt"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.AppendWorkItemEntry(domain.WorkItemEntry{WorkItemID: wi.ID, Kind: domain.WorkItemEntryKindHandoff, MetaJSON: cancelMeta, BodyMarkdown: "cancel"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build >200 work item IDs to exercise batching across chunk boundaries.
+	ids := make([]string, 0, workItemViewQueryBatchSize+15)
+	for i := 0; i < workItemViewQueryBatchSize+10; i++ {
+		ids = append(ids, fmt.Sprintf("missing-wi-%d", i))
+	}
+	ids = append(ids, wi.ID, wi.ID, "")
+
+	projected, err := store.ListWorkItemViewEntries(ids)
+	if err != nil {
+		t.Fatalf("ListWorkItemViewEntries failed: %v", err)
+	}
+	entries := projected[wi.ID]
+	if len(entries) != 5 {
+		t.Fatalf("expected 5 non-audit entries, got %d: %+v", len(entries), entries)
+	}
+	for _, e := range entries {
+		if e.Kind == domain.WorkItemEntryKindAudit {
+			t.Fatalf("audit entry should be filtered out by SQL projection")
+		}
+		if e.Kind != domain.WorkItemEntryKindHandoff && e.MetaJSON != "" {
+			t.Fatalf("non-handoff entry %s should have empty MetaJSON, got %q", e.Kind, e.MetaJSON)
+		}
+		if len(e.MetaJSON) > 512 {
+			t.Fatalf("handoff MetaJSON was not compacted (len=%d)", len(e.MetaJSON))
+		}
+		if strings.Contains(e.MetaJSON, "hugeDetail") || strings.Contains(e.MetaJSON, "evidence") {
+			t.Fatalf("compact MetaJSON leaked bulky payload fields: %q", e.MetaJSON)
+		}
+	}
+	fullEntries, err := store.ListWorkItemEntries(wi.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantView := domain.ComputeWorkItemViewState(domain.WorkItemViewStateInput{
+		WorkItem: domain.WorkItem{ID: wi.ID, DeliveryStage: domain.DeliveryStageRunning, Status: domain.WorkItemStatusActive},
+		Entries:  fullEntries,
+	})
+	gotView := domain.ComputeWorkItemViewState(domain.WorkItemViewStateInput{
+		WorkItem: domain.WorkItem{ID: wi.ID, DeliveryStage: domain.DeliveryStageRunning, Status: domain.WorkItemStatusActive},
+		Entries:  entries,
+	})
+	if gotView.Stage != wantView.Stage || gotView.DisplayLabel != wantView.DisplayLabel || gotView.Tone != wantView.Tone || gotView.IsRunning != wantView.IsRunning ||
+		(gotView.LastDispatchedAt == nil) != (wantView.LastDispatchedAt == nil) ||
+		(gotView.LastDispatchedAt != nil && !gotView.LastDispatchedAt.Equal(*wantView.LastDispatchedAt)) {
+		t.Fatalf("compact projection view %+v diverged from full view %+v", gotView, wantView)
 	}
 }
