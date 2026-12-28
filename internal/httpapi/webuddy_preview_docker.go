@@ -27,7 +27,6 @@ import (
 const (
 	defaultPreviewDockerImage = "node:20-bookworm"
 	defaultPreviewDockerPort  = 3000
-	dockerPreviewEntryScript  = `if [ -f /app/scripts/seed_demo.js ] && [ ! -f /data/exam.db ]; then node /app/scripts/seed_demo.js || true; fi; exec "$@"`
 	dockerPreviewBridgeScript = `const net=require('net');const p=Number(process.argv[1]||3000);const s=net.connect({host:'127.0.0.1',port:p});let ok=false;s.once('connect',()=>{ok=true;process.stdout.write('OK\n');process.stdin.pipe(s);s.pipe(process.stdout);});s.on('error',e=>{if(!ok)process.stderr.write((e&&e.message)||'connect error');process.exit(1);});s.on('close',()=>process.exit(0));process.stdin.on('end',()=>s.end());`
 )
 
@@ -123,9 +122,6 @@ func shellSingleQuote(s string) string {
 }
 
 func buildDockerPreviewEntryScript(spec dockerPreviewRunSpec) string {
-	if len(spec.BuildCommands) == 0 && len(spec.SeedCommands) == 0 {
-		return dockerPreviewEntryScript
-	}
 	var b strings.Builder
 	for _, argv := range spec.BuildCommands {
 		if len(argv) == 0 {
@@ -142,12 +138,20 @@ func buildDockerPreviewEntryScript(spec dockerPreviewRunSpec) string {
 	if len(spec.SeedCommands) > 0 {
 		marker := strings.TrimSpace(spec.SeedMarker)
 		if marker == "" {
-			marker = ".ade_seeded"
+			marker = defaultPreviewSeedMarker
 		}
 		markerPath := "/data/" + strings.TrimPrefix(filepath.ToSlash(filepath.Clean(marker)), "/")
+		attemptPath := "/data/" + defaultPreviewSeedAttemptMarker
 		b.WriteString("if [ ! -f ")
 		b.WriteString(shellSingleQuote(markerPath))
 		b.WriteString(" ]; then ")
+		onFailure := " || true; "
+		if spec.SeedMarker == "" {
+			b.WriteString("touch ")
+			b.WriteString(shellSingleQuote(attemptPath))
+			b.WriteString(" || true; seed_ok=1; ")
+			onFailure = " || seed_ok=0; "
+		}
 		for _, argv := range spec.SeedCommands {
 			if len(argv) == 0 {
 				continue
@@ -158,16 +162,18 @@ func buildDockerPreviewEntryScript(spec dockerPreviewRunSpec) string {
 				}
 				b.WriteString(shellSingleQuote(tok))
 			}
-			b.WriteString(" || true; ")
+			b.WriteString(onFailure)
 		}
 		if spec.SeedMarker == "" {
-			b.WriteString("touch ")
+			b.WriteString(`[ "$seed_ok" = 1 ] && touch `)
 			b.WriteString(shellSingleQuote(markerPath))
+			b.WriteString(" && rm -f ")
+			b.WriteString(shellSingleQuote(attemptPath))
 			b.WriteString(" || true; ")
 		}
 		b.WriteString("fi; ")
-	} else {
-		b.WriteString("if [ -f /app/scripts/seed_demo.js ] && [ ! -f /data/exam.db ]; then node /app/scripts/seed_demo.js || true; fi; ")
+	} else if !shouldSkipImplicitSeed(spec.DataDir) {
+		b.WriteString("if [ -f /app/scripts/seed_demo.js ] && [ ! -f /data/.ade_seeded ]; then touch /data/.ade_seed_attempted || true; node /app/scripts/seed_demo.js && touch /data/.ade_seeded && rm -f /data/.ade_seed_attempted || true; fi; ")
 	}
 	b.WriteString("exec \"$@\"")
 	return b.String()
@@ -750,8 +756,10 @@ func (c *dockerExecConn) Close() error {
 	})
 	return nil
 }
-func (c *dockerExecConn) LocalAddr() net.Addr  { return dockerExecAddr("host-preview-proxy") }
-func (c *dockerExecConn) RemoteAddr() net.Addr { return dockerExecAddr(fmt.Sprintf("%s:127.0.0.1:%d", c.container, c.port)) }
+func (c *dockerExecConn) LocalAddr() net.Addr { return dockerExecAddr("host-preview-proxy") }
+func (c *dockerExecConn) RemoteAddr() net.Addr {
+	return dockerExecAddr(fmt.Sprintf("%s:127.0.0.1:%d", c.container, c.port))
+}
 func (c *dockerExecConn) SetDeadline(time.Time) error      { return nil }
 func (c *dockerExecConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *dockerExecConn) SetWriteDeadline(time.Time) error { return nil }

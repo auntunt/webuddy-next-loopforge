@@ -2,6 +2,8 @@ package preview_test
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -101,6 +103,14 @@ high_risk_paths:
 				yaml: "version: 2\npreview:\n  runtime: static\n",
 			},
 			{
+				name: "external_entry",
+				yaml: "version: 1\npreview:\n  runtime: static\n  entry: https://other.example/\n",
+			},
+			{
+				name: "external_healthcheck",
+				yaml: "version: 1\npreview:\n  runtime: static\nhealthcheck:\n  path: //other.example/\n",
+			},
+			{
 				name: "parent_traversal_static_dir",
 				yaml: "version: 1\npreview:\n  runtime: static\n  static_dir: ../etc\n",
 			},
@@ -137,6 +147,74 @@ high_risk_paths:
 			})
 		}
 	})
+}
+
+func TestADEContractQuickPaths(t *testing.T) {
+	const doc = `version: 1
+preview:
+  runtime: static
+  quick_paths: ["/", "/health", "/login", "/app?a=1", "/admin.html", " /login "]
+`
+	c, err := preview.ParseADEContract([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"/", "/health", "/login", "/app?a=1", "/admin.html"}
+	if !reflect.DeepEqual(c.Preview.QuickPaths, want) {
+		t.Fatalf("quick paths = %q, want %q", c.Preview.QuickPaths, want)
+	}
+	data, err := json.Marshal(c.Preview)
+	if err != nil || !strings.Contains(string(data), `"quickPaths":`) || strings.Contains(string(data), "quick_paths") {
+		t.Fatalf("unexpected preview JSON %s, err=%v", data, err)
+	}
+	rendered, err := preview.RenderADEContractYAML(c, "")
+	if err != nil || !strings.Contains(rendered, "quick_paths:") {
+		t.Fatalf("missing YAML quick_paths, err=%v", err)
+	}
+
+	for _, path := range []string{
+		"", "relative", "https://other.example", "http://other.example", "javascript:alert(1)",
+		"data:text/plain,hello", "/javascript:alert(1)", "/https://other.example",
+		"//", "//other.example", "///other.example", "/%2fother.example", "/../x", "/a/..?x=1",
+		"/a/%2e%2e/x", "/a\\b", "/%5Cother.example", "/broken%xx", "/a%0d%0a",
+		"/a\x00b", "/a\tb", "/a\x7f", "/a\n", "\r/a", "/a\u0085",
+	} {
+		c := preview.ADEContract{Version: 1, Preview: preview.ADEPreviewSpec{Runtime: "static", QuickPaths: []string{"/", path}}}
+		if err := preview.ValidateADEContract(&c); err == nil || !strings.Contains(err.Error(), "preview.quick_paths[1]") {
+			t.Errorf("expected quick_paths rejection for %q, got %v", path, err)
+		}
+	}
+}
+
+func TestADEContractPresetStaticQuickPaths(t *testing.T) {
+	root := t.TempDir()
+	write := func(dir, name string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(root, "index.html")
+	write(root, "docs page.html")
+	outside := t.TempDir()
+	write(outside, "outside.html")
+	if err := os.Symlink(outside, filepath.Join(root, "public")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "outside.html"), filepath.Join(root, "link.html")); err != nil {
+		t.Fatal(err)
+	}
+	c, _, err := preview.DetectADEContractPreset(root)
+	if err != nil || !reflect.DeepEqual(c.Preview.QuickPaths, []string{"/", "/docs%20page.html"}) {
+		t.Fatalf("unsafe or unexpected preset paths %q, err=%v", c.Preview.QuickPaths, err)
+	}
+	for i := 39; i >= 0; i-- {
+		write(root, fmt.Sprintf("%02d.html", i))
+	}
+	paths := preview.DiscoverStaticQuickPaths(root)
+	if len(paths) != 33 || paths[0] != "/" || paths[1] != "/00.html" || paths[32] != "/31.html" {
+		t.Fatalf("unexpected capped paths %q", paths)
+	}
 }
 
 func TestMatchHighRiskPaths(t *testing.T) {
@@ -371,5 +449,43 @@ func TestGenerateADEContractIncludesTMHInspectFn(t *testing.T) {
 	}
 	if !foundQuick {
 		t.Fatalf("expected TMH quick path /checkout in %+v", contract.Preview.QuickPaths)
+	}
+}
+
+func TestValidateContractURLPath_AllowsDoubleDotsInNonTraversalPositions(t *testing.T) {
+	raw := "version: 1\npreview:\n  runtime: static\n  quick_paths:\n    - /\n    - /reports/v1..v2.html\n    - /search?range=1..10\nhealthcheck:\n  path: /reports/v1..v2.html\n"
+	c, err := preview.ParseADEContract([]byte(raw))
+	if err != nil {
+		t.Fatalf("expected non-traversal double dots to be valid, got %v", err)
+	}
+	if len(c.Preview.QuickPaths) != 3 {
+		t.Fatalf("expected 3 quick paths, got %+v", c.Preview.QuickPaths)
+	}
+	for _, bad := range []string{"/a/../b", "/a/%2e%2e/b", "/a/..%2fb", "/a/%5c/b", "/%2f/evil.example"} {
+		y := "version: 1\npreview:\n  runtime: static\n  quick_paths:\n    - " + bad + "\n"
+		if _, err := preview.ParseADEContract([]byte(y)); err == nil {
+			t.Errorf("expected %q to be rejected", bad)
+		}
+	}
+}
+
+func TestDiscoverStaticQuickPaths_UsesServedDirectory(t *testing.T) {
+	dir := t.TempDir()
+	for _, rel := range []string{"public/index.html", "public/about.html", "reports.html", "dist/index.html", "dist/dashboard.html"} {
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("<html></html>"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gotPublic := preview.DiscoverStaticQuickPaths(dir)
+	if !reflect.DeepEqual(gotPublic, []string{"/", "/about.html"}) {
+		t.Fatalf("expected public-only quick paths [/, /about.html], got %+v", gotPublic)
+	}
+	gotDist := preview.DiscoverStaticQuickPathsInDir(dir, "dist")
+	if !reflect.DeepEqual(gotDist, []string{"/", "/dashboard.html"}) {
+		t.Fatalf("expected dist quick paths [/, /dashboard.html], got %+v", gotDist)
 	}
 }

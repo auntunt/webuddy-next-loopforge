@@ -177,69 +177,17 @@ func allocFreeLocalPort() (int, error) {
 	return addr.Port, nil
 }
 
-func serverIndexDefinesCleanWExamRoutes(serverIndexPath string) bool {
-	f, err := os.Open(serverIndexPath)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, 512*1024))
-	if err != nil || len(raw) == 0 {
-		return false
-	}
-	src := string(raw)
-	hasRoute := func(route string) bool {
-		return strings.Contains(src, "'"+route+"'") ||
-			strings.Contains(src, `"`+route+`"`) ||
-			strings.Contains(src, "`"+route+"`")
-	}
-	if hasRoute("/login") && hasRoute("/exam") {
-		return true
-	}
-	blocksHTML := (strings.Contains(src, "endsWith('.html')") ||
-		strings.Contains(src, `endsWith(".html")`) ||
-		strings.Contains(src, "\\.html")) &&
-		(strings.Contains(src, "404") || strings.Contains(src, "403") || strings.Contains(src, "redirect"))
-	return blocksHTML
-}
-
 func detectPreviewQuickPaths(repoPath string) []string {
-	paths := []string{"/"}
-	seen := map[string]bool{"/": true}
-	// Detect WExam clean routes ONLY when server/index.js actually registers clean routes
-	// or explicitly blocks direct *.html access; static-only server/index.js falls through to *.html.
-	serverIndexPath := filepath.Join(repoPath, "server", "index.js")
-	if info, err := os.Stat(serverIndexPath); err == nil && !info.IsDir() {
-		if _, pErr := os.Stat(filepath.Join(repoPath, "public", "exam.html")); pErr == nil {
-			if serverIndexDefinesCleanWExamRoutes(serverIndexPath) {
-				for _, u := range []string{"/login", "/exam", "/result", "/admin"} {
-					if !seen[u] {
-						seen[u] = true
-						paths = append(paths, u)
-					}
-				}
-				return paths
-			}
+	contract, found, err := preview.LoadADEContract(repoPath)
+	if err == nil && found {
+		if len(contract.Preview.QuickPaths) > 0 {
+			return contract.Preview.QuickPaths
+		}
+		if contract.Preview.Runtime == "static" {
+			return preview.DiscoverStaticQuickPathsInDir(repoPath, contract.Preview.StaticDir)
 		}
 	}
-	candidates := []struct {
-		file string
-		url  string
-	}{
-		{"public/admin.html", "/admin.html"},
-		{"public/login.html", "/login.html"},
-		{"admin.html", "/admin.html"},
-		{"login.html", "/login.html"},
-	}
-	for _, c := range candidates {
-		if info, err := os.Stat(filepath.Join(repoPath, c.file)); err == nil && !info.IsDir() {
-			if !seen[c.url] {
-				seen[c.url] = true
-				paths = append(paths, c.url)
-			}
-		}
-	}
-	return paths
+	return preview.DiscoverStaticQuickPaths(repoPath)
 }
 
 func (m *webuddyPreviewManager) status(pid, projName string) previewStatusDTO {
@@ -1141,10 +1089,8 @@ func rewriteDynamicLocationAssignments(src, prefix string) string {
 	return b.String()
 }
 
-// rewriteDynamicLocationCalls rewrites dynamic expressions passed to
-// location.assign(expr) / location.replace(expr) (e.g. WExam login.html's
-// location.assign(destination(me))) so runtime root-relative URLs stay inside
-// the isolated preview prefix via window.__wbPrevRw.
+// rewriteDynamicLocationCalls keeps dynamic location.assign and location.replace
+// destinations inside the isolated preview prefix via window.__wbPrevRw.
 func rewriteDynamicLocationCalls(src, prefix string) string {
 	targets := []string{"location.assign(", "location.replace("}
 	var b strings.Builder
@@ -1513,7 +1459,7 @@ type candidatePreviewSession struct {
 	revoked            bool // invalidated by explicit reset/revocation (blocks both _s and _cand)
 	revokedPathSession bool // invalidated for /app-preview/_s/<sid> path access
 	mu                 sync.Mutex
-	upstreamCookies    map[string]*http.Cookie // server-side upstream jar (e.g. exam_session, exam_session.sig)
+	upstreamCookies    map[string]*http.Cookie // server-side upstream session cookies and signatures
 	resetCount         int
 }
 
@@ -1724,6 +1670,8 @@ type candidatePreviewStatusDTO struct {
 	DataIsolated      bool     `json:"dataIsolated"`
 	HostBridgeAccess  bool     `json:"hostBridgeAccess"` // ALWAYS false
 	AuthBootstrapURL  string   `json:"authBootstrapUrl,omitempty"`
+	ExternalLaunchURL string   `json:"externalLaunchUrl,omitempty"`
+	OriginIsolated    bool     `json:"originIsolated"`
 	PreviewBaseURL    string   `json:"previewBaseUrl,omitempty"`
 	QuickPaths        []string `json:"quickPaths,omitempty"`
 	Command           string   `json:"command,omitempty"`
@@ -1734,14 +1682,119 @@ type candidatePreviewStatusDTO struct {
 	Error             string   `json:"error,omitempty"`
 }
 
+var previewDNSLabel = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
+
+func requestOriginFromContext(c *gin.Context) string {
+	if c == nil || c.Request == nil || strings.TrimSpace(c.Request.Host) == "" {
+		return ""
+	}
+	scheme := "http"
+	if c.Request.TLS != nil || strings.EqualFold(strings.TrimSpace(c.GetHeader("X-Forwarded-Proto")), "https") {
+		scheme = "https"
+	}
+	return scheme + "://" + strings.TrimSpace(c.Request.Host)
+}
+
+func canonicalPreviewOrigin(raw string) (scheme, host, port string, ok bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return "", "", "", false
+	}
+	port = u.Port()
+	if (u.Scheme == "http" && port == "80") || (u.Scheme == "https" && port == "443") {
+		port = ""
+	}
+	return u.Scheme, strings.ToLower(u.Hostname()), port, true
+}
+
+func previewOriginsMatch(a, b string) bool {
+	as, ah, ap, aok := canonicalPreviewOrigin(a)
+	bs, bh, bp, bok := canonicalPreviewOrigin(b)
+	return aok && bok && as == bs && ah == bh && ap == bp
+}
+
+func resolveExternalPreviewOrigin(rawOrigin, candidateID string) (string, bool) {
+	origin, valid, _ := resolveExternalPreviewOriginAgainst(rawOrigin, candidateID, "")
+	return origin, valid
+}
+
+func resolveExternalPreviewOriginAgainst(rawOrigin, candidateID, platformOrigin string) (string, bool, bool) {
+	rawOrigin = strings.TrimSpace(rawOrigin)
+	u, err := url.Parse(rawOrigin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
+		u.User != nil || strings.ContainsAny(rawOrigin, "?#") ||
+		(u.EscapedPath() != "" && u.EscapedPath() != "/") || strings.HasSuffix(u.Host, ":") {
+		return "", false, false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return "", false, false
+		}
+	}
+
+	host := u.Hostname()
+	isWildcard := false
+	if strings.HasPrefix(u.Host, "[") {
+		if !strings.Contains(host, ":") || net.ParseIP(host) == nil {
+			return "", false, false
+		}
+	} else {
+		if base, wildcard := strings.CutPrefix(host, "*."); wildcard {
+			isWildcard = true
+			if candidateID == "" || net.ParseIP(base) != nil {
+				return "", false, false
+			}
+			// Hash the original ID so case, punctuation and long common prefixes stay distinct.
+			sum := sha256.Sum256([]byte(candidateID))
+			label := "cand-" + hex.EncodeToString(sum[:16])
+			host = label + "." + base
+			u.Host = label + strings.TrimPrefix(u.Host, "*")
+		}
+		if len(host) > 253 {
+			return "", false, false
+		}
+		for _, part := range strings.Split(host, ".") {
+			if !previewDNSLabel.MatchString(part) {
+				return "", false, false
+			}
+		}
+	}
+	resolved := u.Scheme + "://" + u.Host
+	// Wildcard origins isolate each candidate onto a dedicated subdomain.
+	// Single external origins are isolated only when distinct from the platform origin.
+	isolated := isWildcard
+	if platformOrigin != "" {
+		isolated = !previewOriginsMatch(resolved, platformOrigin)
+	}
+	return resolved, true, isolated
+}
+
+func formatExternalPreviewLaunchURL(rawOrigin, candidateID, relativePath string) (string, bool) {
+	urlStr, valid, _ := formatExternalPreviewLaunchURLAgainst(rawOrigin, candidateID, relativePath, "")
+	return urlStr, valid
+}
+
+func formatExternalPreviewLaunchURLAgainst(rawOrigin, candidateID, relativePath, platformOrigin string) (string, bool, bool) {
+	origin, ok, isolated := resolveExternalPreviewOriginAgainst(rawOrigin, candidateID, platformOrigin)
+	if !ok || !strings.HasPrefix(relativePath, "/") || strings.HasPrefix(relativePath, "//") {
+		return "", false, false
+	}
+	u, err := url.ParseRequestURI(relativePath)
+	if err != nil || strings.HasPrefix(u.Path, "//") || strings.ContainsRune(u.Path, '\\') {
+		return "", false, false
+	}
+	return origin + relativePath, true, isolated
+}
+
 type candidatePreviewManager struct {
-	mu          sync.Mutex
-	maxActive   int
-	rootDir     string
-	instances   map[string]*candidatePreviewInstance
-	queue       []queuedCandidatePreview
-	authCodes   map[string]*previewAuthCode
-	sessions    map[string]*candidatePreviewSession
+	mu        sync.Mutex
+	maxActive int
+	rootDir   string
+	instances map[string]*candidatePreviewInstance
+	queue     []queuedCandidatePreview
+	authCodes map[string]*previewAuthCode
+	sessions  map[string]*candidatePreviewSession
 }
 
 func newCandidatePreviewManager() *candidatePreviewManager {
@@ -2144,8 +2197,40 @@ func runContractHealthcheck(port int, hc preview.ADEHealthcheckSpec) bool {
 	return slices.Contains(hc.ExpectStatus, resp.StatusCode)
 }
 
+// Older demo seeds used the database itself as the marker. Avoid reseeding
+// existing data when switching to the default .ade_seeded marker.
+func hasPreviewDatabase(dataDir string) bool {
+	entries, err := os.ReadDir(dataDir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.Type().IsRegular() && filepath.Ext(entry.Name()) == ".db" {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *candidatePreviewManager) startIsolatedNodeOrStaticProcess(ctx context.Context, inst *candidatePreviewInstance, sourceRepoPath string) error {
 	return m.startIsolatedNodeOrStaticProcessWithTier(ctx, inst, sourceRepoPath, "")
+}
+
+const (
+	defaultPreviewSeedMarker        = ".ade_seeded"
+	defaultPreviewSeedAttemptMarker = ".ade_seed_attempted"
+)
+
+func shouldSkipImplicitSeed(dataDir string) bool {
+	if _, err := os.Stat(filepath.Join(dataDir, defaultPreviewSeedMarker)); err == nil {
+		return true
+	}
+	// If a previous implicit seed run started but did not succeed, always allow retry
+	// even when it left behind a partial *.db file.
+	if _, err := os.Stat(filepath.Join(dataDir, defaultPreviewSeedAttemptMarker)); err == nil {
+		return false
+	}
+	return hasPreviewDatabase(dataDir)
 }
 
 func (m *candidatePreviewManager) startIsolatedNodeOrStaticProcessWithTier(ctx context.Context, inst *candidatePreviewInstance, sourceRepoPath, policyTier string) error {
@@ -2156,6 +2241,9 @@ func (m *candidatePreviewManager) startIsolatedNodeOrStaticProcessWithTier(ctx c
 	inst.PreviewTier = tier
 	inst.Preset = preset
 	inst.HealthcheckPath = contract.Healthcheck.Path
+	if tier == "l2_preset" && len(contract.Seed.Commands) > 0 && contract.Seed.MarkerFile == "" && shouldSkipImplicitSeed(inst.DataRootDir) {
+		contract.Seed.Commands = nil
+	}
 
 	// Always reject symlinked node_modules in snapshot before any runtime/cache check
 	// (including runtimeDependencyCount == 0 or when WEBUDDY_PREVIEW_CACHE_ROOT is unset).
@@ -2178,6 +2266,8 @@ func (m *candidatePreviewManager) startIsolatedNodeOrStaticProcessWithTier(ctx c
 	inst.UpstreamURL = fmt.Sprintf("http://127.0.0.1:%d", port)
 	if len(contract.Preview.QuickPaths) > 0 {
 		inst.QuickPaths = append([]string(nil), contract.Preview.QuickPaths...)
+	} else if contract.Preview.Runtime == "static" {
+		inst.QuickPaths = preview.DiscoverStaticQuickPathsInDir(inst.SnapshotDir, contract.Preview.StaticDir)
 	} else {
 		inst.QuickPaths = detectPreviewQuickPaths(inst.SnapshotDir)
 	}
@@ -2302,10 +2392,14 @@ func (m *candidatePreviewManager) startIsolatedNodeOrStaticProcessWithTier(ctx c
 	if len(contract.Seed.Commands) > 0 {
 		markerRel := contract.Seed.MarkerFile
 		if markerRel == "" {
-			markerRel = ".ade_seeded"
+			markerRel = defaultPreviewSeedMarker
 		}
 		markerPath := filepath.Join(inst.DataRootDir, filepath.FromSlash(markerRel))
+		attemptPath := filepath.Join(inst.DataRootDir, defaultPreviewSeedAttemptMarker)
 		if _, dbErr := os.Stat(markerPath); dbErr != nil {
+			if contract.Seed.MarkerFile == "" {
+				_ = os.WriteFile(attemptPath, []byte("pending\n"), 0o644)
+			}
 			allSeedOK := true
 			for _, seedCmdStr := range contract.Seed.Commands {
 				argv, pErr := preview.ParseCommandArgv(seedCmdStr)
@@ -2328,6 +2422,7 @@ func (m *candidatePreviewManager) startIsolatedNodeOrStaticProcessWithTier(ctx c
 			}
 			if allSeedOK && contract.Seed.MarkerFile == "" {
 				_ = os.WriteFile(markerPath, []byte("ok\n"), 0o644)
+				_ = os.Remove(attemptPath)
 			}
 		}
 	}
@@ -2537,10 +2632,14 @@ func (h *webuddyEnvHandlers) candidatePreviewStatus(c *gin.Context) {
 	if !ok {
 		return
 	}
-	c.JSON(http.StatusOK, buildCandidatePreviewStatusDTO(cid, pid))
+	c.JSON(http.StatusOK, buildCandidatePreviewStatusDTOForOrigin(cid, pid, requestOriginFromContext(c)))
 }
 
 func buildCandidatePreviewStatusDTO(cid, pid string) candidatePreviewStatusDTO {
+	return buildCandidatePreviewStatusDTOForOrigin(cid, pid, "")
+}
+
+func buildCandidatePreviewStatusDTOForOrigin(cid, pid, platformOrigin string) candidatePreviewStatusDTO {
 	m := defaultCandidatePreviewMgr
 	m.mu.Lock()
 	inst := m.instances[cid]
@@ -2549,7 +2648,9 @@ func buildCandidatePreviewStatusDTO(cid, pid string) candidatePreviewStatusDTO {
 	maxAct := m.maxActive
 	m.mu.Unlock()
 
+	_, _, isolated := resolveExternalPreviewOriginAgainst(os.Getenv("WEBUDDY_PREVIEW_EXTERNAL_ORIGIN"), cid, platformOrigin)
 	dto := candidatePreviewStatusDTO{
+		OriginIsolated:    isolated,
 		OK:                true,
 		State:             "stopped",
 		Running:           false,
@@ -2650,29 +2751,7 @@ func (d *deps) launchCandidatePreviewWithInput(c *gin.Context, cid string, userI
 		existing.touch()
 		code := m.mintOneTimeAuthCodeLocked(userID, userName, cid, existing.ProjectID, existing.TopicID, in.EntryPath)
 		m.mu.Unlock()
-		c.JSON(http.StatusOK, candidatePreviewStatusDTO{
-			OK:                true,
-			State:             "running",
-			Running:           true,
-			ActiveCandidateID: cid,
-			MaxActivePreviews: m.maxActive,
-			CandidateID:       cid,
-			ProjectID:         existing.ProjectID,
-			TopicID:           existing.TopicID,
-			FrozenCommitSHA:   existing.FrozenCommitSHA,
-			FrozenTreeSHA:     existing.FrozenTreeSHA,
-			SnapshotPreserved: true,
-			DataIsolated:      true,
-			HostBridgeAccess:  false,
-			AuthBootstrapURL:  fmt.Sprintf("/app-preview/_cand/%s/_auth?code=%s", url.PathEscape(cid), url.QueryEscape(code)),
-			PreviewBaseURL:    fmt.Sprintf("/app-preview/_cand/%s/", url.PathEscape(cid)),
-			QuickPaths:        existing.QuickPaths,
-			Command:           existing.Command,
-			PreviewTier:       existing.PreviewTier,
-			Preset:            existing.Preset,
-			HealthcheckPath:   existing.HealthcheckPath,
-			Message:           "已签发一次性候选体验授权（绑定本人与当前版本）",
-		})
+		c.JSON(http.StatusOK, buildCandidatePreviewLaunchDTOForOrigin(existing, m.maxActive, code, "已签发一次性候选体验授权（绑定本人与当前版本）", requestOriginFromContext(c)))
 		return
 	}
 
@@ -2863,12 +2942,23 @@ func (d *deps) launchCandidatePreviewWithInput(c *gin.Context, cid string, userI
 	code := m.mintOneTimeAuthCodeLocked(userID, userName, cid, inst.ProjectID, inst.TopicID, in.EntryPath)
 	m.mu.Unlock()
 
-	c.JSON(http.StatusOK, candidatePreviewStatusDTO{
+	c.JSON(http.StatusOK, buildCandidatePreviewLaunchDTOForOrigin(inst, m.maxActive, code, "隔离候选预览已启动，已签发短期一次性授权", requestOriginFromContext(c)))
+}
+
+func buildCandidatePreviewLaunchDTO(inst *candidatePreviewInstance, maxActive int, code, message string) candidatePreviewStatusDTO {
+	return buildCandidatePreviewLaunchDTOForOrigin(inst, maxActive, code, message, "")
+}
+
+func buildCandidatePreviewLaunchDTOForOrigin(inst *candidatePreviewInstance, maxActive int, code, message, platformOrigin string) candidatePreviewStatusDTO {
+	cid := inst.CandidateID
+	authURL := fmt.Sprintf("/app-preview/_cand/%s/_auth?code=%s", url.PathEscape(cid), url.QueryEscape(code))
+	externalURL, _, isolated := formatExternalPreviewLaunchURLAgainst(os.Getenv("WEBUDDY_PREVIEW_EXTERNAL_ORIGIN"), cid, authURL, platformOrigin)
+	return candidatePreviewStatusDTO{
 		OK:                true,
 		State:             "running",
 		Running:           true,
 		ActiveCandidateID: cid,
-		MaxActivePreviews: m.maxActive,
+		MaxActivePreviews: maxActive,
 		CandidateID:       cid,
 		ProjectID:         inst.ProjectID,
 		TopicID:           inst.TopicID,
@@ -2877,15 +2967,17 @@ func (d *deps) launchCandidatePreviewWithInput(c *gin.Context, cid string, userI
 		SnapshotPreserved: true,
 		DataIsolated:      true,
 		HostBridgeAccess:  false,
-		AuthBootstrapURL:  fmt.Sprintf("/app-preview/_cand/%s/_auth?code=%s", url.PathEscape(cid), url.QueryEscape(code)),
+		AuthBootstrapURL:  authURL,
+		ExternalLaunchURL: externalURL,
+		OriginIsolated:    isolated,
 		PreviewBaseURL:    fmt.Sprintf("/app-preview/_cand/%s/", url.PathEscape(cid)),
 		QuickPaths:        inst.QuickPaths,
 		Command:           inst.Command,
 		PreviewTier:       inst.PreviewTier,
 		Preset:            inst.Preset,
 		HealthcheckPath:   inst.HealthcheckPath,
-		Message:           "隔离候选预览已启动，已签发短期一次性授权",
-	})
+		Message:           message,
+	}
 }
 
 // POST /api/webuddy/preview/candidates/:candidateId/stop
@@ -3306,10 +3398,9 @@ func (h *webuddyEnvHandlers) ephemeralSessionPreviewProxy(c *gin.Context) {
 //     redirect to /app-preview/_s/<ephemeralSid>/<nextPath> — ZERO long-lived tokens
 //     in URL and ZERO document.open/write/close!
 //   - Backward-compatible cookie-less /_attach & /_reset endpoints for existing callers.
-//   - Server-side per-user-per-candidate upstream CookieJar (captures WExam exam_session & exam_session.sig
-//     including Secure/HttpOnly/SameSite=Lax without cross-candidate Path=/ leakage or SESSION_KICKED collisions).
+//   - Server-side upstream cookie jar scoped to each user and candidate, including signed session cookies.
 //   - Safe CSP preservation (keeps all upstream directives, narrowly sets frame-ancestors).
-//   - Same-Origin CSRF & X-Forwarded-Proto alignment for WExam vnet @94dec8f.
+//   - Same-Origin CSRF headers and X-Forwarded-Proto alignment.
 func (h *webuddyEnvHandlers) candidatePreviewProxy(c *gin.Context) {
 	// Parse /app-preview/_cand/<candidateId>/<rest...> from c.Param("path")
 	rawRest := strings.TrimPrefix(c.Param("path"), "/")
@@ -3544,7 +3635,7 @@ func (h *webuddyEnvHandlers) proxyCandidateRequest(
 			}
 		}
 
-		// Align Same-Origin CSRF headers + X-Forwarded-Proto for WExam vnet @94dec8f!
+		// Align Same-Origin CSRF headers and X-Forwarded-Proto with the upstream.
 		originURL := upstreamScheme + "://" + target.Host
 		if upstreamScheme == "https" {
 			r.Header.Set("X-Forwarded-Proto", "https")
@@ -3553,14 +3644,14 @@ func (h *webuddyEnvHandlers) proxyCandidateRequest(
 		r.Header.Set("Referer", originURL+upstreamPath)
 		r.Header.Set("Sec-Fetch-Site", "same-origin")
 
-		// Replay ONLY this (userId, candidateId) server-side upstream cookies (e.g. exam_session & exam_session.sig)!
+		// Replay only the upstream cookies for this user and candidate.
 		for _, ck := range sess.snapshotUpstreamCookies() {
 			r.AddCookie(ck)
 		}
 	}
 
 	proxy.ModifyResponse = func(resp *http.Response) error {
-		// Capture ALL upstream Set-Cookie headers (e.g. exam_session + exam_session.sig)
+		// Capture upstream Set-Cookie headers (including session and signature cookies)
 		// into the server-side per-user-per-candidate jar and strip from browser response
 		// so cookies NEVER collide across candidates or fail under WebView 3rd-party cookie blocking!
 		if upstreamSet := resp.Cookies(); len(upstreamSet) > 0 {

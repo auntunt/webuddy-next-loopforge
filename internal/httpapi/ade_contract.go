@@ -415,7 +415,7 @@ func (h *adeContractHandlers) CandidatePreviewStatus(c *gin.Context) {
 	if !ok {
 		return
 	}
-	c.JSON(http.StatusOK, buildCandidatePreviewStatusDTO(cand.ID, wi.ProjectID))
+	c.JSON(http.StatusOK, buildCandidatePreviewStatusDTOForOrigin(cand.ID, wi.ProjectID, requestOriginFromContext(c)))
 }
 
 // POST /api/v1/work-items/:id/candidates/:candId/preview/stop
